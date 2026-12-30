@@ -1,0 +1,8 @@
+## Interface: 30300
+## Title: Global Scaling Objectives UI
+## Notes: Companion UI for mod-global-scaling-objectives: floating World-Quest style Objectives Tracker, live Wanted Bounty compass radar, Daily Contracts, Streak stats, and live RAM config/reward tuning.
+## Author: mama128
+## Version: 1.0.0
+## SavedVariables: GlobalScalingObjectivesUIDB
+
+GlobalScalingObjectivesUI.lua
