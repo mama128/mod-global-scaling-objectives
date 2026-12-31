@@ -154,6 +154,11 @@ While `mod-global-scaling-objectives` is **100% plug-and-play server-side** and 
 ## 🖼️ Showcase
 
 <details>
+<img width="2867" height="1512" alt="CATA" src="https://github.com/user-attachments/assets/18c54a54-f695-4ddc-9fe4-9e1e83ae68df" />
+<img width="2867" height="1512" alt="MANN" src="https://github.com/user-attachments/assets/0dbbe860-c303-4423-b691-8dd2b9ea9717" />
+<img width="2867" height="1512" alt="ASPEC" src="https://github.com/user-attachments/assets/f68e5a26-b46c-4080-aeba-47a843fe1ae2" />
+<img width="2867" height="1512" alt="XALDIM" src="https://github.com/user-attachments/assets/5ec4f5e0-a6ed-4424-ad67-1e000d887938" />
+<img width="2867" height="1512" alt="FALLENALLI" src="https://github.com/user-attachments/assets/ba9daf9e-d975-4af9-9a4b-b835c7ad348a" />
 <img width="2867" height="1409" alt="ScourgeEnf" src="https://github.com/user-attachments/assets/afda69a4-21fe-4252-8c49-aa5c3d87f65c" />
 <img width="2867" height="1412" alt="Rival Vanguard" src="https://github.com/user-attachments/assets/11462441-9ce7-4279-8cb0-aed253bdedce" />
 <img width="2867" height="1411" alt="MurlocEmp" src="https://github.com/user-attachments/assets/71bc171a-7c8b-41c4-8c70-2d231c5dd9ed" />
