@@ -601,6 +601,8 @@ namespace ObjConfig
         int8 RankOverride = -1;       // -1=Tier default, 0=Normal, 1=Elite, 2=RareElite, 3=Boss, 4=Rare
         int8 EscortRankOverride = -1; // -1=Tier default, 0..4
         float HealthMultOverride = 1.0f;
+        float EscortHealthMultOverride = 1.0f;
+        float EscortDamageMultOverride = 1.0f;
         std::vector<std::string> PartnerIds;
         std::vector<BountyEscortDef> InlinePartners;
 
@@ -1078,13 +1080,13 @@ static void BuildCarrierPoolsInRAM()
             continue;
 
         cleanCandidates.push_back(entry);
-        if (cleanCandidates.size() >= 144u)
+        if (cleanCandidates.size() >= 200u)
             break;
     }
 
     std::vector<uint32> pools[4];
     size_t idx = 0;
-    size_t caps[4] = { 48u, 32u, 32u, 32u };
+    size_t caps[4] = { 64u, 44u, 44u, 48u };
     for (int b = 0; b < 4; ++b)
     {
         while (pools[b].size() < caps[b] && idx < cleanCandidates.size())
@@ -1183,9 +1185,9 @@ static void PatchCarrierTemplateInRAM(
     mut->minlevel   = static_cast<decltype(mut->minlevel)>(finalLvl);
     mut->maxlevel   = static_cast<decltype(mut->maxlevel)>(finalLvl);
     mut->expansion  = static_cast<decltype(mut->expansion)>(targetExp);
-    mut->ModHealth  = std::clamp(targetModHp, 0.5f, 50.0f);
+    mut->ModHealth  = std::clamp(targetModHp, 0.10f, 50.0f);
     SetModHealthExtraSafe(*mut, 1.0f);
-    SetDamageModSafe(*mut, std::clamp(targetDmgMod, 0.25f, 10.0f));
+    SetDamageModSafe(*mut, std::clamp(targetDmgMod, 0.10f, 10.0f));
     SetBaseAttackTimeSafe(*mut, 2000u);
     SetUnitClassSafe(*mut, 1u);
     // Patch faction & UNIT_FLAG_IMMUNE_TO_NPC (0x200) BEFORE SummonCreature so wild mobs never aggro on spawn!
@@ -1884,7 +1886,9 @@ static void ParsePresetFile(
             else if (key == "partneronly")  cur.PartnerOnly = (valLow == "1" || valLow == "true" || valLow == "yes");
             else if (key == "rank")         cur.RankOverride = static_cast<int8>(std::clamp<uint32>(static_cast<uint32>(std::stoul(val)), 0u, 4u));
             else if (key == "escortrank")   cur.EscortRankOverride = static_cast<int8>(std::clamp<uint32>(static_cast<uint32>(std::stoul(val)), 0u, 4u));
-            else if (key == "healthmult")   cur.HealthMultOverride = std::clamp(std::stof(val), 0.25f, 10.0f);
+            else if (key == "healthmult")       cur.HealthMultOverride = std::clamp(std::stof(val), 0.10f, 10.0f);
+            else if (key == "escorthealthmult") cur.EscortHealthMultOverride = std::clamp(std::stof(val), 0.10f, 5.0f);
+            else if (key == "escortdamagemult") cur.EscortDamageMultOverride = std::clamp(std::stof(val), 0.10f, 5.0f);
             else if (key == "partner" || key == "partners")
             {
                 std::stringstream ss(val);
@@ -2068,7 +2072,7 @@ static void ParsePresetFile(
                     std::string modelTok;
                     if (is >> ed.Count >> modelTok >> ed.Scale)
                     {
-                        ed.Count = std::min<uint32>(ed.Count, 4u);
+                        ed.Count = std::min<uint32>(ed.Count, 25u);
                         if (!modelTok.empty() && (modelTok[0] == 'e' || modelTok[0] == 'E'))
                         {
                             ed.IsCreatureEntry = true;
@@ -2317,14 +2321,23 @@ static void SendAddonObjectivesSync(Player* player)
     }
 
     {
+        auto fmtGuid = [](uint64 gVal, bool compact) -> std::string
+        {
+            std::string h = FormatGuidHex(gVal);
+            if (compact && h.size() > 2 && h[0] == '0' && (h[1] == 'x' || h[1] == 'X'))
+                return h.substr(2);
+            return h;
+        };
+
+        bool compactGuids = (snap.Bounty.PartnerGuids.size() > 5u);
         std::string allGuids;
         if (snap.Bounty.Active)
         {
-            allGuids = FormatGuidHex(snap.Bounty.TargetGuid.GetRawValue());
+            allGuids = fmtGuid(snap.Bounty.TargetGuid.GetRawValue(), compactGuids);
             for (ObjectGuid const& pg : snap.Bounty.PartnerGuids)
             {
                 if (pg && pg != snap.Bounty.TargetGuid)
-                    allGuids += "," + FormatGuidHex(pg.GetRawValue());
+                    allGuids += "," + fmtGuid(pg.GetRawValue(), compactGuids);
             }
         }
 
@@ -2342,8 +2355,8 @@ static void SendAddonObjectivesSync(Player* player)
             << "|" << snap.Bounty.LastHpPct << "|" << static_cast<uint32>(snap.Bounty.AffixMask)
             << "|" << snap.Bounty.LastRemSec << "|" << (snap.Bounty.InCombatGrace ? 1 : 0)
             << "|" << allGuids
-            << "|" << SanitizePipeText(snap.Bounty.TargetName)
-            << "|" << SanitizePipeText(snap.Bounty.TargetTitle)
+            << "|" << SanitizePipeText(snap.Bounty.TargetName, compactGuids ? 18u : 56u)
+            << "|" << SanitizePipeText(snap.Bounty.TargetTitle, compactGuids ? 10u : 56u)
             << "|" << councilTag;
         SendAddonPacket(player, oss.str());
     }
@@ -2695,10 +2708,38 @@ private:
 // Rewards, Donor Loot & Daily Contracts
 //==================================================================================================
 
+static bool IsChatAnnounceEnabled()
+{
+    std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+    return ObjConfig::AnnounceChat;
+}
+
+static uint8 GetMinLevelForCurrencyItem(uint32 itemId)
+{
+    switch (itemId)
+    {
+        // WotLK Emblems (Heroism, Valor, Conquest, Triumph, Frost) -> Level 80+
+        case 40752u:
+        case 40753u:
+        case 45624u:
+        case 47241u:
+        case 49426u:
+            return 80u;
+        // TBC Badge of Justice -> Level 70+
+        case 29434u:
+            return 70u;
+        default:
+            return 0u;
+    }
+}
+
 static void GrantBountyDonorAndBonusLoot(Player* player, std::vector<ObjConfig::BountyDonorLootDef> const& donors, std::vector<ObjConfig::BountyBonusItemDef> const& bonusItems)
 {
     if (!player || !player->IsInWorld() || IsLikelyBotPlayer(player))
         return;
+
+    bool announce = IsChatAnnounceEnabled();
+    uint8 playerLvl = player->GetLevel();
 
     for (auto const& dl : donors)
     {
@@ -2719,6 +2760,9 @@ static void GrantBountyDonorAndBonusLoot(Player* player, std::vector<ObjConfig::
             std::vector<uint32> validItems;
             for (LootItem const& li : tempLoot.items)
             {
+                uint8 minCurrLvl = GetMinLevelForCurrencyItem(li.itemid);
+                if (minCurrLvl > 0 && playerLvl < minCurrLvl)
+                    continue;
                 if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(li.itemid))
                     if (proto->Class != ITEM_CLASS_QUEST && proto->Quality >= ITEM_QUALITY_UNCOMMON)
                         validItems.push_back(li.itemid);
@@ -2729,8 +2773,8 @@ static void GrantBountyDonorAndBonusLoot(Player* player, std::vector<ObjConfig::
             uint32 picked = validItems[urand(0, static_cast<uint32>(validItems.size() - 1))];
             if (player->AddItem(picked, 1))
             {
-                if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(picked))
-                    if (player->GetSession())
+                if (announce && player->GetSession())
+                    if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(picked))
                         ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r Bounty Trophy Loot: |cffffd700[{}]|r", proto->Name1);
             }
         }
@@ -2740,11 +2784,14 @@ static void GrantBountyDonorAndBonusLoot(Player* player, std::vector<ObjConfig::
     {
         if (bi.ItemId == 0 || bi.Count == 0)
             continue;
+        uint8 minCurrLvl = GetMinLevelForCurrencyItem(bi.ItemId);
+        if (minCurrLvl > 0 && playerLvl < minCurrLvl)
+            continue;
         if (bi.ChancePct < 100u && urand(1, 100) > bi.ChancePct)
             continue;
         if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(bi.ItemId))
         {
-            if (player->AddItem(bi.ItemId, bi.Count) && player->GetSession())
+            if (player->AddItem(bi.ItemId, bi.Count) && announce && player->GetSession())
                 ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r Bounty Bonus Item: |cffffd700[{}] x{}|r", proto->Name1, bi.Count);
         }
     }
@@ -2880,12 +2927,21 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
         : 1.0f;
     float totalMult = streakMult * std::max(1.0f, extraRewardMult);
 
-    uint32 finalGold = static_cast<uint32>(std::round(static_cast<float>(baseGold) * totalMult));
+    uint32 maxLevel = std::max<uint32>(1u, sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL));
+    float goldLevelMult = 1.0f;
+    if (player->GetLevel() < maxLevel)
+    {
+        float lvlRatio = static_cast<float>(player->GetLevel()) / static_cast<float>(maxLevel);
+        goldLevelMult = lvlRatio * lvlRatio;
+    }
+
+    uint32 finalGold = (baseGold > 0)
+        ? std::max<uint32>(1u, static_cast<uint32>(std::round(static_cast<float>(baseGold) * totalMult * goldLevelMult)))
+        : 0u;
     if (finalGold > 0)
         player->ModifyMoney(static_cast<int32>(finalGold * 10000u));
 
     uint32 awardedXP = 0;
-    uint32 maxLevel = sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL);
     if (xpOn && player->GetLevel() < maxLevel)
     {
         if (QuestXPEntry const* xpEntry = sQuestXPStore.LookupEntry(player->GetLevel()))
@@ -2902,7 +2958,8 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
     }
 
     uint32 awardedEmblems = 0;
-    if (emblemItemId > 0 && baseEmblems > 0 && sObjectMgr->GetItemTemplate(emblemItemId))
+    uint8 minEmblemLvl = GetMinLevelForCurrencyItem(emblemItemId);
+    if (emblemItemId > 0 && baseEmblems > 0 && player->GetLevel() >= minEmblemLvl && sObjectMgr->GetItemTemplate(emblemItemId))
         if (player->AddItem(emblemItemId, baseEmblems))
             awardedEmblems = baseEmblems;
 
@@ -3370,14 +3427,14 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
             return false;
         }
 
-        // Resolve optional Council Partners (up to 4 partners = 5 linked bosses max)
+         // Resolve optional Council Partners (up to 9 partners = 10 linked bosses max)
         std::vector<ObjConfig::BountyPresetDef> councilDefs;
         councilDefs.push_back(preset);
         {
             std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
             for (std::string const& pid : preset.PartnerIds)
             {
-                if (councilDefs.size() >= 5u)
+                if (councilDefs.size() >= 10u)
                     break;
                 auto itP = ObjConfig::PresetsById.find(ToLowerCopy(TrimCopy(pid)));
                 if (itP != ObjConfig::PresetsById.end())
@@ -3386,7 +3443,7 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
         }
         for (auto const& ip : preset.InlinePartners)
         {
-            if (councilDefs.size() >= 5u)
+            if (councilDefs.size() >= 10u)
                 break;
             ObjConfig::BountyPresetDef pDef;
             pDef.Id              = preset.Id + "_Partner";
@@ -3447,14 +3504,14 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
         std::vector<SpawnedBossEntry> spawnedBosses;
         constexpr float TWO_PI = 6.28318530f;
 
-        float councilDmgMult = isCouncil ? std::max(0.60f, 1.0f / std::pow(static_cast<float>(totalBosses), 0.35f)) : 1.0f;
+        float councilDmgMult = isCouncil ? std::max(0.40f, 1.0f / std::pow(static_cast<float>(totalBosses), 0.35f)) : 1.0f;
 
         for (uint32 bIdx = 0; bIdx < totalBosses; ++bIdx)
         {
             ObjConfig::BountyPresetDef const& def = councilDefs[bIdx];
             uint8 bossRank  = (def.RankOverride >= 0) ? static_cast<uint8>(def.RankOverride) : static_cast<uint8>(tierRank[targetTier]);
-            float bossHpMod = std::max(0.5f, tierHpMod[targetTier] * def.HealthMultOverride * councilHpMult);
-            float bossDmgMod = std::max(0.5f, tierDmgMod[targetTier] * councilDmgMult);
+            float bossHpMod = std::max(0.15f, tierHpMod[targetTier] * def.HealthMultOverride * councilHpMult);
+            float bossDmgMod = std::max(0.25f, tierDmgMod[targetTier] * councilDmgMult);
 
             bool bossNeutral = (def.NeutralOverride >= 0) ? (def.NeutralOverride != 0) : useNeutral;
             if (isDun || isRaid)
@@ -3479,7 +3536,7 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
             Position bPos = spawnPos;
             if (isCouncil)
             {
-                float cRad = (totalBosses == 2u) ? 4.5f : 6.0f;
+                float cRad = (totalBosses == 2u) ? 4.5f : ((totalBosses <= 5u) ? 6.5f : 9.0f);
                 float cAng = spawnPos.GetOrientation() + (TWO_PI / static_cast<float>(totalBosses)) * static_cast<float>(bIdx);
                 float bx = tx + cRad * std::cos(cAng);
                 float by = ty + cRad * std::sin(cAng);
@@ -3562,12 +3619,27 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
             for (auto const& ed : preset.Escorts)
                 totalEscorts += ed.Count;
 
-            uint32 innerCap = std::min<uint32>(5u, totalEscorts);
-            uint32 outerCount = (totalEscorts > innerCap) ? (totalEscorts - innerCap) : 0u;
-            float innerRadius = (targetTier == 3) ? 9.0f : ((targetTier == 2) ? 7.5f : 6.5f);
+            float baseRadius = (targetTier == 3) ? 9.0f : ((targetTier == 2) ? 7.5f : 6.5f);
             if (spawnedCouncil)
-                innerRadius += 4.0f;
-            float outerRadius = innerRadius + 5.5f;
+                baseRadius += (totalBosses > 5u) ? 6.5f : 4.0f;
+
+            struct EscortRingSlot { float Radius; float Angle; };
+            std::vector<EscortRingSlot> ringSlots;
+            ringSlots.reserve(totalEscorts);
+            uint32 remEsc = totalEscorts;
+            uint32 ringIdx = 0;
+            while (remEsc > 0)
+            {
+                uint32 ringCap = 6u + ringIdx * 6u; // 6, 12, 18, 24, 30...
+                uint32 ringCnt = std::min<uint32>(ringCap, remEsc);
+                float r = baseRadius + static_cast<float>(ringIdx) * 4.5f;
+                float step = TWO_PI / static_cast<float>(std::max<uint32>(1u, ringCnt));
+                float phaseOff = (ringIdx % 2u == 1u) ? (step * 0.5f) : 0.0f;
+                for (uint32 j = 0; j < ringCnt; ++j)
+                    ringSlots.push_back({ r, spawnPos.GetOrientation() + static_cast<float>(j) * step + phaseOff + 0.35f });
+                remEsc -= ringCnt;
+                ++ringIdx;
+            }
 
             uint32 idxGlobal = 0;
             for (auto const& ed : preset.Escorts)
@@ -3577,26 +3649,16 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
                     continue;
 
                 uint8 escRank = (preset.EscortRankOverride >= 0) ? static_cast<uint8>(preset.EscortRankOverride) : static_cast<uint8>(tierEscRnk[targetTier]);
-                float escHpMod = (escRank >= 3u) ? 2.5f : ((escRank == 2u) ? 1.75f : ((escRank == 1u) ? 1.25f : 1.0f));
-                PatchCarrierTemplateInRAM(escCarrier, ed.Name.empty() ? "Bounty Guard" : ed.Name, ed.Title, preset.CreatureType, escRank, refLevel, true, useNeutral, escHpMod, 1.0f);
+                float escHpBase = (escRank >= 3u) ? 2.5f : ((escRank == 2u) ? 1.75f : ((escRank == 1u) ? 1.25f : 1.0f));
+                float escHpMod  = std::clamp(escHpBase * preset.EscortHealthMultOverride, 0.10f, 25.0f);
+                float escDmgMod = std::clamp(preset.EscortDamageMultOverride, 0.10f, 5.0f);
+                PatchCarrierTemplateInRAM(escCarrier, ed.Name.empty() ? "Bounty Guard" : ed.Name, ed.Title, preset.CreatureType, escRank, refLevel, true, useNeutral, escHpMod, escDmgMod);
 
                 uint32 spawnedForCarrier = 0;
                 for (uint32 k = 0; k < ed.Count; ++k)
                 {
-                    float radius = innerRadius;
-                    float eAng = spawnPos.GetOrientation();
-                    if (idxGlobal < innerCap)
-                    {
-                        float step = TWO_PI / static_cast<float>(std::max<uint32>(1u, innerCap));
-                        eAng += static_cast<float>(idxGlobal) * step + 0.5f;
-                    }
-                    else
-                    {
-                        radius = outerRadius;
-                        uint32 outerIdx = idxGlobal - innerCap;
-                        float step = TWO_PI / static_cast<float>(std::max<uint32>(1u, outerCount));
-                        eAng += (static_cast<float>(outerIdx) + 0.5f) * step + 0.5f;
-                    }
+                    float radius = (idxGlobal < ringSlots.size()) ? ringSlots[idxGlobal].Radius : baseRadius;
+                    float eAng   = (idxGlobal < ringSlots.size()) ? ringSlots[idxGlobal].Angle  : spawnPos.GetOrientation();
                     ++idxGlobal;
 
                     float ex = tx + radius * std::cos(eAng);
@@ -3749,7 +3811,7 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
             councilMsg = " (" + std::to_string(spawnedBosses.size()) + " bosses" + (sharedHp ? ", Shared HP" : "") + ")";
         }
 
-        if (player->GetSession())
+        if (IsChatAnnounceEnabled() && player->GetSession())
         {
             ChatHandler(player->GetSession()).PSendSysMessage(
                 "|cff33ccff[Objectives]|r [T{} {} | TempSummon #{}] |cffffaa33{}|r{}{} appeared {} yd {}{}!",
@@ -3879,7 +3941,7 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
         ObjConfig::PlayerStates[player->GetGUID().GetRawValue()].Bounty = b;
     }
 
-    if (player->GetSession())
+    if (IsChatAnnounceEnabled() && player->GetSession())
     {
         std::string afxStr = FormatBountyAffixNames(assignedAffixes);
         ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r New Wanted Bounty: |cffffaa33{}|r{} ({} yd {})",
@@ -4155,7 +4217,7 @@ static void SchedulePlayerRadarLoop(Player* player)
 
                         if (expired && !inCombatGrace)
                         {
-                            if (player->GetSession())
+                            if (IsChatAnnounceEnabled() && player->GetSession())
                                 ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r Your Wanted Bounty timed out and escaped.");
                             ClearPlayerBounty(player, true);
                             SendAddonObjectivesSync(player);
@@ -4886,7 +4948,7 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
                         updatedCouncil = true;
                     }
                 }
-                if (updatedCouncil && player->GetSession())
+                if (updatedCouncil && IsChatAnnounceEnabled() && player->GetSession())
                 {
                     ChatHandler(player->GetSession()).PSendSysMessage(
                         "|cff33ccff[Objectives]|r Council member |cffffaa33{}|r defeated ({} remaining)!",
@@ -5114,7 +5176,7 @@ void Global_Scaling_Objectives_UnitScript::ModifySpellDamageTaken(Unit* target, 
         {
             double mult = 1.0 + static_cast<double>(tDmg[tier]) / 100.0;
             if (cSize > 1u)
-                mult *= std::max(0.60, 1.0 / std::pow(static_cast<double>(cSize), 0.35));
+                mult *= std::max(0.40, 1.0 / std::pow(static_cast<double>(cSize), 0.35));
             if (std::abs(mult - 1.0) > 0.001)
                 damage = std::max<int32>(1, static_cast<int32>(static_cast<double>(damage) * mult));
         }

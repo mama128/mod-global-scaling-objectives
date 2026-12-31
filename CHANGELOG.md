@@ -4,32 +4,42 @@ All notable changes to **`mod-global-scaling-objectives`** are documented in thi
 
 ---
 
-## [v2.1.0] - 2026-12-31 — Multi-Boss Councils, Shared Health, Carrier Hardening & Anti-OS Balance
+## [v2.1.0] - 2026-12-31 — 10-Boss Grand Councils, Army Mode, Level-Aware Rewards & Anti-OS Balance
 
 ### Added
-- **Multi-Boss Councils & Shared Health (`SharedHealth`, `Partner`, `PartnerOnly`):**
-  - Supports linked encounters of **2 to 5 bosses** via `.ini` section references (`Partner = Boss_B, Boss_C`) or inline definitions (`Partner = e34496 0.85 16567 Eydis Darkbane|Dark Twin`).
-  - **`SharedHealth = 1`:** Synchronizes HP percentage across all living council members in `OnDamage` (recursion-guarded) with simultaneous defeat and single reward payout (`+15%` HP per extra partner to offset cleave/multi-DoT).
-  - **Independent Councils (`SharedHealth = 0`):** Automatically softens per-boss HP (`1 / sqrt(N)`) and damage (`1 / N^0.35`), switches radar tracking to the next living council boss on kill, and awards loot when the final boss falls.
-  - Pulling any boss or escort rallies the entire council and escort squad.
+- **Multi-Boss Councils & Shared Health (2 to 10 Linked Bosses):**
+  - Supports linked encounters of **2 to 10 bosses** (surpassing ToC 25 Faction Champions) via `.ini` section references (`Partner = Boss_B, Boss_C`) or inline definitions (`Partner = e34496 0.85 16567 Eydis Darkbane|Dark Twin`).
+  - **`SharedHealth = 1`:** Synchronizes HP percentage across all living council members in `OnDamage` (recursion-guarded) with simultaneous defeat and a single unified reward payout (`+15%` HP per extra partner to offset cleave/multi-DoT).
+  - **Independent Councils (`SharedHealth = 0`):** Automatically softens per-boss HP (`1 / sqrt(N)`) and damage (`1 / N^0.35`, floor `0.40`), expands spawn radius (`9.0 yd` for 6–10 bosses), hands off live radar tracking to the next living boss on kill, and awards loot when the final boss falls.
+  - Pulling any boss or escort automatically rallies the entire council and army.
+- **Massive Army Battles & Concentric Ring Formations (`EscortHealthMult`, `EscortDamageMult`):**
+  - Increased escort pack cap from `4` to **`25` units per pack** and expanded RAM carrier pools to **200 clean `rank = 0` shells** (`64` Escort / `44` T1 / `44` T2 / `48` T3).
+  - Escorts now deploy automatically in **concentric battalion rings** (`6 -> 12 -> 18 -> 24 -> 30...` spaced by `4.5 yd`) outside the boss(es) and lieutenants.
+  - Added per-preset `.ini` keys `EscortHealthMult` and `EscortDamageMult` (down to `0.10x`) so armies of 30–40+ weak infantry melt cleanly under AoE while the General and Lieutenants anchor the fight.
 - **Configurable Ranks, Escort Ranks & Anti-One-Shot Ceiling:**
-  - Added `Bounty.Tier1..3.Rank`, `Bounty.Tier1..3.EscortRank`, `Bounty.Tier1..3.HealthMod`, `Bounty.Tier1..3.DamageMod`, and `Bounty.MaxHitPctHP` (default `35%` victim MaxHP per single hit/spell, running after all scaling hooks).
+  - Added `Bounty.Tier1..3.Rank`, `Bounty.Tier1..3.EscortRank`, `Bounty.Tier1..3.HealthMod`, `Bounty.Tier1..3.DamageMod`, and `Bounty.MaxHitPctHP` (default `35%` victim MaxHP per single hit/spell, running after all scaling hooks including `mod-global-scaling`).
   - Added per-preset `.ini` overrides (`Rank`, `EscortRank`, `HealthMult`) and live RAM commands (`.gsobj set maxhitpct`, `t1rank..t3rank`, `t1escrank..t3escrank`).
-- **Wide Double-Ring Escort Formation & Smart Ground/Zone Spawning:**
-  - Escorts now deploy in clean inner/outer rings (`6.5 / 7.5 / 9.0 yd` + outer ring beyond 5 guards) with extra spacing around councils.
-  - Flying mounts now snap spawns cleanly to real terrain (`300 yd` downward height lookup), and Tier 3 Nemesis spawns prioritize Level 80 hostile camps in the **same zone** (`40–110 yd`, max `160 yd`).
+- **Level-Aware Rewards (Quadratic Gold Scaling & Currency Level Gating):**
+  - Characters below max level now receive quadratically scaled Gold (`(level / maxLevel)^2`, floor `1g`) alongside `QuestXP.dbc` leveling XP and Streak multipliers, while max-level characters continue receiving 100% base Gold.
+  - Automatically gates endgame currency tokens across objectives, `BonusItems`, and `DonorLoot`: **WotLK Emblems** (`40752`, `40753`, `45624`, `47241`, `49426`) require **Level 80+**, and **TBC Badge of Justice** (`29434`) requires **Level 70+**.
+- **250+ Community `.ini` Bounty Packs (`objectives/bounties/community/`):**
+  - Ships a massive optional community pack collection covering Vanilla, TBC, WotLK, Cataclysm–Midnight iconic villains, Corrupted Azeroth Heroes, 19 Massive Army Battles, 15 Grand Councils (7–10 bosses), Shared-Health Twins, Historical/Mythology/RPG tributes, Seasonal events, and solo leveling Lieutenants.
 - **Addon Council Support (`GlobalScalingObjectivesUI` v2.1.0):**
-  - Displays live council badges (`[2/2 Shared]`, `[3/3 Council]`) in the Tracker HUD, Active tab, and creature tooltips, and highlights **every** linked council member GUID on hover.
+  - Displays live council badges (`[2/2 Shared]`, `[10/10 Council]`) in the Tracker HUD, Active tab, and creature tooltips, highlights **every** linked council member GUID on hover, and uses compact hex GUID encoding when 6–10 bosses are active to stay safely within WoW 3.3.5a's `CHAT_MSG_ADDON` packet limit.
 
 ### Fixed
 - **Empty RAM Carrier Pools (`0 | 0 | 0 | 0`) & Double-Dipping One-Shots:**
-  - Fixed `BuildCarrierPoolsInRAM()` rejecting nearly all ACDB templates due to `UNIT_FLAG2_REGENERATE_POWER` (`0x800`), and restricted pools to clean unused `rank = 0` shells with normalized `ModHealth`, `ModHealthExtra`, `DamageModifier`, `BaseAttackTime`, and `unit_class` (eliminating multi-million melee hits from unspawned raid boss templates).
+  - Fixed `BuildCarrierPoolsInRAM()` rejecting nearly all ACDB templates due to `UNIT_FLAG2_REGENERATE_POWER` (`0x800`), and restricted pools to clean unused `rank = 0` shells with normalized `ModHealth`, `ModHealthExtra`, `DamageModifier`, `BaseAttackTime`, and `unit_class` (eliminating multi-million hits from unspawned raid boss templates).
   - Eliminated silent fallback from `SpawnMode = 1` to `Mode 0` (logs explicit diagnostic messages instead of promoting local mobs) and switched carrier restoration to reference-counted `OnCreatureRemoveWorld` cleanup (zero leaked carriers, corpse names preserved while looting).
-- **Wild Mob Interference:** Patched `faction` and `UNIT_FLAG_IMMUNE_TO_NPC` (`0x200`) onto leased templates **before** `SummonCreature` and rejected wild NPC damage in `OnDamage`/`ModifyMeleeDamage`, preventing local mobs from attacking or killing spawned bounties/escorts.
+- **Wild Mob Interference & Smart Ground/Zone Spawning:**
+  - Patched `faction` and `UNIT_FLAG_IMMUNE_TO_NPC` (`0x200`) onto leased templates **before** `SummonCreature` and rejected wild NPC damage in `OnDamage`/`ModifyMeleeDamage`, preventing local mobs from attacking or killing spawned bounties/escorts.
+  - Flying mounts now snap spawns cleanly to real terrain (`300 yd` downward height lookup), and Tier 3 Nemesis spawns prioritize Level 80 hostile camps in the **same zone** (`40–110 yd`, max `160 yd`).
 - **Bounty Champion Affixes & Neutral Combat Targeting:**
-  - Replaced `25771` (*Forbearance*) on **Thornguard** (and starter presets) with `467` (*Thorns* Rank 1), and replaced `28478` (*Kel'Thuzad's Frostbolt*) in `Thane_Skadi_Kin` / README with `15659` (*Chain Lightning*).
+  - Replaced `25771` (*Forbearance*) on **Thornguard** and starter presets with `467` (*Thorns* Rank 1), and replaced `28478` (*Kel'Thuzad's Frostbolt*) in `Thane_Skadi_Kin` / README with `15659` (*Chain Lightning*).
   - Replaced `IsHostileTo()` with `IsActiveCombatEnemy()` in affix pulses and random-target spell selection so Neutral (`Faction 7`) bounties properly trigger *Flamebound*, *Frostborn*, *Stormcaller*, *Shadowveil*, and *Venomous* in combat, and moved affix ticking directly onto `BountyCombatEvent` with visual cues.
-- **Inline Partner Parsing:** Properly strips optional `[WeaponMode]` and `[AuraSpellID]` tokens before the partner's display name (preventing Spell IDs like `16567` from leaking into creature names).
+- **Complete `AnnounceChat = 0` Silence & Inline Partner Parsing:**
+  - `GlobalScalingObjectives.AnnounceChat = 0` (`.gsobj set chat off`) now consistently silences all personal chat messages (spawn, timeout, council kills, trophy/bonus loot, and objective completion) while keeping the addon HUD and toasts active.
+  - Properly strips optional `[WeaponMode]` and `[AuraSpellID]` tokens before inline `Partner` names (preventing Spell IDs like `16567` from leaking into boss names).
 
 ---
 
