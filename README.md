@@ -154,7 +154,11 @@ While `mod-global-scaling-objectives` is **100% plug-and-play server-side** and 
 ## 🖼️ Showcase
 
 <details>
-
+<img width="2867" height="1409" alt="ScourgeEnf" src="https://github.com/user-attachments/assets/afda69a4-21fe-4252-8c49-aa5c3d87f65c" />
+<img width="2867" height="1412" alt="Rival Vanguard" src="https://github.com/user-attachments/assets/11462441-9ce7-4279-8cb0-aed253bdedce" />
+<img width="2867" height="1411" alt="MurlocEmp" src="https://github.com/user-attachments/assets/71bc171a-7c8b-41c4-8c70-2d231c5dd9ed" />
+<img width="2867" height="1409" alt="KhepRa" src="https://github.com/user-attachments/assets/de20d72d-4b8b-46e6-bdb7-9dc3c39a785a" />
+<img width="2867" height="1409" alt="AnqEmp" src="https://github.com/user-attachments/assets/bc5fabb4-6070-4401-8560-7f3f56a0f876" />
 </details>
 
 ---
