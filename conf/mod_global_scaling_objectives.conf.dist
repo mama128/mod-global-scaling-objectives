@@ -1,9 +1,11 @@
 [worldserver]
 [GlobalScalingObjectives]
 # ==============================================================================
-# MOD-GLOBAL-SCALING-OBJECTIVES (AzerothCore 3.3.5a)
-# Dynamic Overworld Zone Objectives, Wanted Bounty Hunts (with live compass),
-# Dungeon/Raid Objectives, Daily Contracts & Session Streak Rewards.
+# MOD-GLOBAL-SCALING-OBJECTIVES v2.1.0 (AzerothCore 3.3.5a)
+# Dynamic Overworld Zone Objectives, 3-Tier TempSummon Nemesis Bounties with
+# BlankAI, Multi-Boss Councils (2-5 linked bosses with optional SharedHealth),
+# double-ring themed Escorts, countdown timers (in-combat grace), community .ini
+# preset folders, Dungeon/Raid Objectives, Daily Contracts & Streak Rewards.
 # 100% RAM-only, ZERO SQL, ZERO MPQ, Playerbot-safe, hot-reloadable.
 # Every setting below can also be tuned live in RAM via `.gsobj set` or `/gsobj`.
 # ==============================================================================
@@ -13,8 +15,18 @@ GlobalScalingObjectives.AddonSync = 1
 GlobalScalingObjectives.AnnounceChat = 1
 GlobalScalingObjectives.AutoGenerateOnEnter = 1
 
+# Folder scanned recursively for .ini Bounty packs (auto-exports built-in packs on first start).
+# Drop custom / community / AI-generated .ini files into .../community/ and run `.gsobj reload`.
+GlobalScalingObjectives.BountiesDir = "configs/modules/objectives/bounties"
+
 # Comma-separated Map IDs excluded from all objectives (Battlegrounds/Arenas are always excluded)
 GlobalScalingObjectives.ExcludedMaps = ""
+
+# Comma-separated AreaTable Zone IDs protected from automatic World Event bounty spawns
+# Default protects starter zones & capital cities (Elwynn, Durotar, Dun Morogh, Tirisfal,
+# Teldrassil, Mulgore, Eversong, Azuremyst, Stormwind, Ironforge, Orgrimmar, Thunder Bluff,
+# Darnassus, Undercity, Shattrath, Dalaran).
+GlobalScalingObjectives.ExcludedZones = "12,14,1,85,141,215,3430,3524,1519,1537,1637,1638,1657,1497,3703,4395"
 
 # ==============================================================================
 # 1. OVERWORLD ZONE OBJECTIVES
@@ -26,16 +38,97 @@ GlobalScalingObjectives.Zone.EliteCount = 4
 GlobalScalingObjectives.Zone.EliteChancePct = 25
 
 # ==============================================================================
-# 2. OVERWORLD WANTED BOUNTY HUNTS
+# 2. WANTED BOUNTIES - 3-TIER NEMESIS TEMPSUMMONS, COUNCILS & .INI PACKS
 # ==============================================================================
 GlobalScalingObjectives.Bounty.Enable = 1
-# Radius in yards (50-500) to scan for hostile targets (prefers Rares > Elites > Normals)
+
+# SpawnMode:
+#   1 = TempSummon Nemesis Carrier (default, recommended): leases clean rank-0 RAM
+#       shells with BlankAI, unique Name/Title/Model/Weapons, custom spells, yells,
+#       weather, multi-boss councils, double-ring escorts & per-GUID donor loot.
+#       Never silently falls back to Mode 0; wild world mobs ignore spawned bounties.
+#   0 = Promote Existing Hostile Mob (per-GUID combat buff + visual aura only)
+GlobalScalingObjectives.Bounty.SpawnMode = 1
+
+# Safety for leveling players: spawned Nemesis & Escorts start Neutral (yellow / defensive)
+# so passing players are never ambushed unless they choose to engage.
+GlobalScalingObjectives.Bounty.NeutralUntilAttacked = 1
+
+# Spawn themed escort packs alongside Nemesis bounties (defined in .ini presets)
+GlobalScalingObjectives.Bounty.Escorts.Enable = 1
+
+# Optional: allow spawning neutral "Intruder" bounties inside Dungeons & Raids (OFF by default)
+GlobalScalingObjectives.Bounty.AllowInInstances = 0
+
+# Server-wide announcement when a Tier 3 Nemesis World Event appears in the Overworld
+GlobalScalingObjectives.Bounty.Tier3.WorldAnnounce = 1
+
+# Scan radius (50-500 yd) for Mode 0 scanning and Tier 3 Lv 80 camp placement (clamped 110-160 yd)
 GlobalScalingObjectives.Bounty.ScanRadius = 250
-# Combat empowerment on active Wanted Bounty targets (uses damage hooks, 100% mod-global-scaling safe)
-GlobalScalingObjectives.Bounty.DmgPct = 15
-GlobalScalingObjectives.Bounty.RedPct = 15
-# Cosmetic visual aura applied to the active Wanted Bounty (46231 = Intense Fire, 0 = none)
+
+# Fallback visual aura when no preset/affix aura is assigned (46231 = Intense Fire, 0 = none)
 GlobalScalingObjectives.Bounty.AuraSpellId = 46231
+
+# Anti-one-shot safety ceiling (% of victim MaxHP per single hit/spell from spawned bounties/escorts).
+# Runs AFTER all scaling hooks (including mod-global-scaling). Set 0 to disable.
+GlobalScalingObjectives.Bounty.MaxHitPctHP = 35
+
+# Optional automatic World Event spawning in hostile zones (0 = manual / on-demand only)
+GlobalScalingObjectives.Bounty.AutoSpawn.IntervalSec = 0
+GlobalScalingObjectives.Bounty.AutoSpawn.ChancePct = 35
+
+# --- 3 Bounty Difficulty Tiers (1=Lieutenant Solo, 2=Champion Group, 3=Nemesis Guild/World) ---
+# Spawn weights (relative probability when spawning a random tier)
+GlobalScalingObjectives.Bounty.Tier1.Weight = 55
+GlobalScalingObjectives.Bounty.Tier2.Weight = 30
+GlobalScalingObjectives.Bounty.Tier3.Weight = 15
+
+# Expiration timer in seconds (0 = unlimited). Always grants In-Combat Grace so a bounty
+# never despawns mid-fight; once out of combat after expiry, it flees and restores cleanly.
+GlobalScalingObjectives.Bounty.Tier1.DurationSec = 480
+GlobalScalingObjectives.Bounty.Tier2.DurationSec = 600
+GlobalScalingObjectives.Bounty.Tier3.DurationSec = 900
+
+# Creature classification rank per Tier (0=Normal, 1=Elite, 2=RareElite, 3=Boss Skull, 4=Rare).
+# Can also be overridden per preset in .ini files via `Rank = ...` and `EscortRank = ...`.
+GlobalScalingObjectives.Bounty.Tier1.Rank = 1
+GlobalScalingObjectives.Bounty.Tier2.Rank = 2
+GlobalScalingObjectives.Bounty.Tier3.Rank = 3
+
+GlobalScalingObjectives.Bounty.Tier1.EscortRank = 0
+GlobalScalingObjectives.Bounty.Tier2.EscortRank = 1
+GlobalScalingObjectives.Bounty.Tier3.EscortRank = 1
+
+# Base RAM template ModHealth & DamageModifier per Tier (normalized on clean rank-0 shells;
+# keep moderate if pairing with mod-global-scaling Overworld Rank multipliers).
+GlobalScalingObjectives.Bounty.Tier1.HealthMod = 1.5
+GlobalScalingObjectives.Bounty.Tier2.HealthMod = 2.5
+GlobalScalingObjectives.Bounty.Tier3.HealthMod = 4.0
+
+GlobalScalingObjectives.Bounty.Tier1.DamageMod = 1.15
+GlobalScalingObjectives.Bounty.Tier2.DamageMod = 1.35
+GlobalScalingObjectives.Bounty.Tier3.DamageMod = 1.65
+
+# Combat empowerment via damage/reduction hooks (100% mod-global-scaling safe)
+GlobalScalingObjectives.Bounty.Tier1.DmgPct = 10
+GlobalScalingObjectives.Bounty.Tier1.RedPct = 15
+GlobalScalingObjectives.Bounty.Tier2.DmgPct = 20
+GlobalScalingObjectives.Bounty.Tier2.RedPct = 30
+GlobalScalingObjectives.Bounty.Tier3.DmgPct = 35
+GlobalScalingObjectives.Bounty.Tier3.RedPct = 45
+
+# --- Semi-Boss Champion Traits (distinct from mod-epic-bosses Dungeon/Raid affixes) ---
+#   flamebound  - Fire Aura (46231): 15 yd Fire Nova every ~7s
+#   frostborn   - Frost Armor (12544): 15 yd Frost pulse + visual burst
+#   thornguard  - Thorns (467): extra -10% dmg taken + 15% melee thorns reflect
+#   stormcaller - Charged Glow (23511): Chain Lightning up to 3 players (35 yd)
+#   shadowveil  - Shadowform (16567): 3.5s Shadow Shroud (-35% dmg taken) + Shadow lash
+#   venomous    - Toxic Aura (33902): melee Venom (-12% dmg dealt 4s) + 15 yd Toxic splash
+GlobalScalingObjectives.Bounty.Affixes.Enable = 1
+GlobalScalingObjectives.Bounty.Affixes.Count = 1
+GlobalScalingObjectives.Bounty.Affixes.Pool = "all"
+GlobalScalingObjectives.Bounty.Affixes.RewardBonusPct = 25
+GlobalScalingObjectives.Bounty.Affixes.BonusEmblems = 1
 
 # ==============================================================================
 # 3. DUNGEON & RAID OBJECTIVES
@@ -51,22 +144,24 @@ GlobalScalingObjectives.Raid.BossCount = 3
 # 4. DAILY CONTRACTS (DETERMINISTIC DAILY ROTATION, REROLLABLE)
 # ==============================================================================
 GlobalScalingObjectives.Daily.Enable = 1
-# Number of active daily contracts (1-3)
 GlobalScalingObjectives.Daily.Count = 3
 
 # ==============================================================================
-# 5. REWARDS & SESSION STREAK BONUS
+# 5. REWARDS (PER TIER) & SESSION STREAK BONUS
 # ==============================================================================
 # Emblem / Token ItemID awarded on completion (49426 = Emblem of Frost, 47241 = Triumph, 0 = disable)
 GlobalScalingObjectives.Rewards.EmblemItemId = 49426
-# Also award QuestXP.dbc leveling XP when below max level
 GlobalScalingObjectives.Rewards.XP.Enable = 1
 
 GlobalScalingObjectives.Rewards.Zone.Gold = 25
 GlobalScalingObjectives.Rewards.Zone.Emblems = 1
 
-GlobalScalingObjectives.Rewards.Bounty.Gold = 40
-GlobalScalingObjectives.Rewards.Bounty.Emblems = 2
+GlobalScalingObjectives.Rewards.Bounty.Tier1.Gold = 35
+GlobalScalingObjectives.Rewards.Bounty.Tier1.Emblems = 1
+GlobalScalingObjectives.Rewards.Bounty.Tier2.Gold = 65
+GlobalScalingObjectives.Rewards.Bounty.Tier2.Emblems = 3
+GlobalScalingObjectives.Rewards.Bounty.Tier3.Gold = 120
+GlobalScalingObjectives.Rewards.Bounty.Tier3.Emblems = 5
 
 GlobalScalingObjectives.Rewards.Dungeon.Gold = 60
 GlobalScalingObjectives.Rewards.Dungeon.Emblems = 3

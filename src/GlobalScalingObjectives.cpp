@@ -4,6 +4,12 @@
  */
 
 #include "GlobalScalingObjectives.hpp"
+#include "ScriptedCreature.h"
+#include "TemporarySummon.h"
+#include "LootMgr.h"
+#include "SpellDefines.h"
+#include "SpellInfo.h"
+#include "SpellMgr.h"
 #include "Log.h"
 #include "Map.h"
 #include "Group.h"
@@ -14,6 +20,7 @@
 #include "Opcodes.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
+#include "WorldSessionMgr.h"
 #include "ObjectMgr.h"
 #include "ObjectAccessor.h"
 #include "Random.h"
@@ -23,14 +30,19 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iomanip>
 #include <list>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
 #include <sstream>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -55,6 +67,172 @@ namespace
         std::function<void()> _cb;
     };
 
+    // Clean melee-only AI for TempSummon Nemesis Bounties & Escorts:
+    // blocks any native scripts while keeping aggro, chasing, melee attacks, and evade reset intact.
+    class BountyBlankAI : public ScriptedAI
+    {
+    public:
+        explicit BountyBlankAI(Creature* creature) : ScriptedAI(creature) { }
+
+        void Reset() override { }
+
+        void UpdateAI(uint32 /*diff*/) override
+        {
+            if (!UpdateVictim())
+                return;
+
+            DoMeleeAttackIfReady();
+        }
+    };
+
+    template <typename T, typename = void>
+    struct HasCreatureDataId1 : std::false_type {};
+    template <typename T>
+    struct HasCreatureDataId1<T, std::void_t<decltype(std::declval<T const&>().id1)>> : std::true_type {};
+
+    template <typename T, typename = void>
+    struct HasCreatureDataId : std::false_type {};
+    template <typename T>
+    struct HasCreatureDataId<T, std::void_t<decltype(std::declval<T const&>().id)>> : std::true_type {};
+
+    template <typename T>
+    uint32 GetCreatureDataEntrySafe(T const& data)
+    {
+        if constexpr (HasCreatureDataId1<T>::value)
+            return data.id1;
+        else if constexpr (HasCreatureDataId<T>::value)
+            return data.id;
+        else
+            return 0u;
+    }
+
+    template <typename T, typename = void>
+    struct HasSpellSchoolImmuneMask : std::false_type {};
+    template <typename T>
+    struct HasSpellSchoolImmuneMask<T, std::void_t<decltype(std::declval<T const&>().SpellSchoolImmuneMask)>> : std::true_type {};
+
+    template <typename T>
+    uint32 GetSchoolImmuneMaskSafe(T const& tpl)
+    {
+        if constexpr (HasSpellSchoolImmuneMask<T>::value)
+            return tpl.SpellSchoolImmuneMask;
+        else
+            return 0u;
+    }
+
+    template <typename T, typename = void>
+    struct HasDamageModifier : std::false_type {};
+    template <typename T>
+    struct HasDamageModifier<T, std::void_t<decltype(std::declval<T&>().DamageModifier)>> : std::true_type {};
+
+    template <typename T, typename = void>
+    struct HasDmgMultiplier : std::false_type {};
+    template <typename T>
+    struct HasDmgMultiplier<T, std::void_t<decltype(std::declval<T&>().dmg_multiplier)>> : std::true_type {};
+
+    template <typename T, typename = void>
+    struct HasModHealthExtra : std::false_type {};
+    template <typename T>
+    struct HasModHealthExtra<T, std::void_t<decltype(std::declval<T&>().ModHealthExtra)>> : std::true_type {};
+
+    template <typename T, typename = void>
+    struct HasBaseAttackTime : std::false_type {};
+    template <typename T>
+    struct HasBaseAttackTime<T, std::void_t<decltype(std::declval<T&>().BaseAttackTime)>> : std::true_type {};
+
+    template <typename T, typename = void>
+    struct HasUnitClass : std::false_type {};
+    template <typename T>
+    struct HasUnitClass<T, std::void_t<decltype(std::declval<T&>().unit_class)>> : std::true_type {};
+
+    template <typename T>
+    float GetDamageModSafe(T const& tpl)
+    {
+        if constexpr (HasDamageModifier<T>::value)
+            return tpl.DamageModifier;
+        else if constexpr (HasDmgMultiplier<T>::value)
+            return tpl.dmg_multiplier;
+        else
+            return 1.0f;
+    }
+
+    template <typename T>
+    void SetDamageModSafe(T& tpl, float val)
+    {
+        if constexpr (HasDamageModifier<T>::value)
+            tpl.DamageModifier = val;
+        else if constexpr (HasDmgMultiplier<T>::value)
+            tpl.dmg_multiplier = val;
+    }
+
+    template <typename T>
+    float GetModHealthExtraSafe(T const& tpl)
+    {
+        if constexpr (HasModHealthExtra<T>::value)
+            return tpl.ModHealthExtra;
+        else
+            return 1.0f;
+    }
+
+    template <typename T>
+    void SetModHealthExtraSafe(T& tpl, float val)
+    {
+        if constexpr (HasModHealthExtra<T>::value)
+            tpl.ModHealthExtra = val;
+    }
+
+    template <typename T>
+    uint32 GetBaseAttackTimeSafe(T const& tpl)
+    {
+        if constexpr (HasBaseAttackTime<T>::value)
+            return tpl.BaseAttackTime;
+        else
+            return 2000u;
+    }
+
+    template <typename T>
+    void SetBaseAttackTimeSafe(T& tpl, uint32 val)
+    {
+        if constexpr (HasBaseAttackTime<T>::value)
+            tpl.BaseAttackTime = val;
+    }
+
+    template <typename T>
+    uint32 GetUnitClassSafe(T const& tpl)
+    {
+        if constexpr (HasUnitClass<T>::value)
+            return static_cast<uint32>(tpl.unit_class);
+        else
+            return 1u;
+    }
+
+    template <typename T>
+    void SetUnitClassSafe(T& tpl, uint32 val)
+    {
+        if constexpr (HasUnitClass<T>::value)
+            tpl.unit_class = static_cast<decltype(tpl.unit_class)>(val);
+    }
+
+    void SetUnitFactionSafe(Unit* unit, uint32 factionId)
+    {
+        if (unit)
+            unit->SetFaction(factionId);
+    }
+
+    uint64 GetSteadyNowMs()
+    {
+        return static_cast<uint64>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    std::string FormatGuidHex(uint64 rawGuid)
+    {
+        std::ostringstream oss;
+        oss << "0x" << std::uppercase << std::hex << std::setw(16) << std::setfill('0') << rawGuid;
+        return oss.str();
+    }
+
     std::string TrimCopy(std::string const& str)
     {
         size_t first = str.find_first_not_of(" \t\r\n");
@@ -62,6 +240,14 @@ namespace
             return "";
         size_t last = str.find_last_not_of(" \t\r\n");
         return str.substr(first, last - first + 1);
+    }
+
+    std::string StripInlineComment(std::string const& line)
+    {
+        size_t pos = line.find('#');
+        if (pos != std::string::npos)
+            return TrimCopy(line.substr(0, pos));
+        return TrimCopy(line);
     }
 
     std::string ToLowerCopy(std::string s)
@@ -89,7 +275,7 @@ namespace
         return result;
     }
 
-    std::string SanitizePipeText(std::string s, size_t maxLen = 48u)
+    std::string SanitizePipeText(std::string s, size_t maxLen = 56u)
     {
         for (char& ch : s)
             if (ch == '|' || ch == '\t' || ch == '\r' || ch == '\n')
@@ -215,11 +401,119 @@ namespace
         uint32 idx = static_cast<uint32>(std::floor((deg + 22.5f) / 45.0f)) % 8u;
         return dirs[idx];
     }
+
+    WorldPacket BuildCreatureQueryPacket(CreatureTemplate const* ci, uint32 entry, LocaleConstant loc_idx)
+    {
+        std::string Name = ci->Name;
+        std::string Title = ci->SubName;
+
+        if (loc_idx >= LOCALE_enUS)
+        {
+            if (CreatureLocale const* cl = sObjectMgr->GetCreatureLocale(entry))
+            {
+                ObjectMgr::GetLocaleString(cl->Name, loc_idx, Name);
+                ObjectMgr::GetLocaleString(cl->Title, loc_idx, Title);
+            }
+        }
+
+        WorldPacket data(SMSG_CREATURE_QUERY_RESPONSE, 100);
+        data << uint32(entry);
+        data << Name;
+        data << uint8(0) << uint8(0) << uint8(0);
+        data << Title;
+        data << ci->IconName;
+        data << uint32(ci->type_flags);
+        data << uint32(ci->type);
+        data << uint32(ci->family);
+        data << uint32(ci->rank);
+        data << uint32(ci->KillCredit[0]);
+        data << uint32(ci->KillCredit[1]);
+        for (uint32 i = 0; i < 4; ++i)
+            data << uint32(ci->GetModelByIdx(i) ? ci->GetModelByIdx(i)->CreatureDisplayID : 0u);
+        data << float(ci->ModHealth);
+        data << float(ci->ModMana);
+        data << uint8(ci->RacialLeader);
+
+        CreatureQuestItemList const* items = sObjectMgr->GetCreatureQuestItemList(entry);
+        for (std::size_t i = 0; i < MAX_CREATURE_QUEST_ITEMS; ++i)
+            data << uint32((items && i < items->size()) ? (*items)[i] : 0u);
+
+        data << uint32(ci->movementId);
+        return data;
+    }
+
+    bool IsActiveCombatEnemy(Creature const* creature, Player const* p)
+    {
+        if (!creature || !p || !p->IsInWorld() || !p->IsAlive() || p->IsGameMaster() || !p->IsInCombat())
+            return false;
+
+        if (creature->GetVictim() == p || creature->IsHostileTo(p))
+            return true;
+
+        if (p->getAttackerForHelper() == creature)
+            return true;
+
+        // Neutral (Faction 7) bounties in combat: match any player/bot in the victim's group
+        if (Unit const* victim = creature->GetVictim())
+        {
+            Player const* vicPlayer = victim->ToPlayer();
+            if (!vicPlayer)
+                if (Unit const* owner = victim->GetCharmerOrOwner())
+                    vicPlayer = owner->ToPlayer();
+
+            if (vicPlayer)
+            {
+                if (vicPlayer == p)
+                    return true;
+                if (vicPlayer->GetGroup() && vicPlayer->GetGroup() == p->GetGroup())
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    Player* SelectRandomAliveCombatPlayer(Creature* creature, float range)
+    {
+        if (!creature)
+            return nullptr;
+        Map* map = creature->FindMap();
+        if (!map)
+            return nullptr;
+
+        std::vector<Player*> valid;
+        auto const& players = map->GetPlayers();
+        for (auto itr = players.begin(); itr != players.end(); ++itr)
+        {
+            Player* p = itr->GetSource();
+            if (p && IsActiveCombatEnemy(creature, p) &&
+                creature->IsWithinDistInMap(p, range) && creature->IsWithinLOSInMap(p))
+            {
+                valid.push_back(p);
+            }
+        }
+        if (valid.empty())
+            return nullptr;
+        return valid[urand(0, static_cast<uint32>(valid.size() - 1))];
+    }
 }
 
 namespace ObjConfig
 {
     constexpr char const* ADDON_PREFIX = "GSO";
+
+    // Distinct Overworld Wanted Bounty Champion Affixes (zero overlap with mod-epic-bosses Dungeon/Raid affixes)
+    enum BountyAffixBit : uint8
+    {
+        BAFX_NONE        = 0,
+        BAFX_FLAMEBOUND  = 1 << 0, // 1  - Aura 46231 (Fire)
+        BAFX_FROSTBORN   = 1 << 1, // 2  - Aura 12544 (Frost Armor)
+        BAFX_THORNGUARD  = 1 << 2, // 4  - Aura 25771 (Thorns)
+        BAFX_STORMCALLER = 1 << 3, // 8  - Aura 23511 (Charged)
+        BAFX_SHADOWVEIL  = 1 << 4, // 16 - Aura 16567 (Shadowform)
+        BAFX_VENOMOUS    = 1 << 5  // 32 - Aura 33902 (Toxic Green)
+    };
+
+    constexpr uint8 BAFX_ALL_MASK = 0x3Fu;
 
     enum DailyKind : uint8
     {
@@ -230,6 +524,90 @@ namespace ObjConfig
         DAILY_RAID_BOSSES     = 4,
         DAILY_COMPLETE_BOUNTY = 5,
         DAILY_COMPLETE_ZONE   = 6
+    };
+
+    struct BountySpellDef
+    {
+        uint32 SpellID = 0;
+        uint32 IntervalMs = 12000;
+        float HealthPct = 100.0f;
+        uint32 TargetType = 0; // 0=Victim, 1=Self, 2=Random
+        uint32 EmoteID = 0;
+        bool Triggered = true;
+    };
+
+    struct BountyEscortDef
+    {
+        uint32 Count = 0;
+        uint32 ModelId = 0;
+        bool IsCreatureEntry = false;
+        float Scale = 0.0f;
+        uint8 WeaponMode = 0;
+        uint32 AuraSpellId = 0;
+        std::string Name;
+        std::string Title;
+    };
+
+    struct BountyDonorLootDef
+    {
+        uint32 DonorEntry = 0;
+        uint32 ChancePct = 100;
+        uint32 Rolls = 1;
+    };
+
+    struct BountyBonusItemDef
+    {
+        uint32 ItemId = 0;
+        uint32 Count = 1;
+        uint32 ChancePct = 100;
+    };
+
+    struct BountyPresetDef
+    {
+        std::string Id;
+        bool Enabled = true;
+        uint8 Tier = 2;             // 1=Lieutenant, 2=Champion, 3=Nemesis
+        uint32 Weight = 100;
+        bool AllMaps = true;
+        std::set<uint32> Maps;
+        bool AllZones = true;
+        std::set<uint32> Zones;
+
+        std::string Name;
+        std::string Title;
+        uint32 ModelId = 0;
+        bool IsCreatureEntry = false;
+        float Scale = 0.0f;
+        uint8 WeaponMode = 0;       // 0=Keep, 1=Hide, 2=Copy eEntry, 3=Custom
+        uint32 CustomWeapons[3] = { 0, 0, 0 };
+        uint32 CreatureType = 7;    // 1..13
+        int8 NeutralOverride = -1;  // -1=Use global config, 0=Hostile, 1=Neutral
+
+        uint32 AuraSpellId = 0;
+        uint32 WeatherType = 0;
+        float WeatherGrade = 0.0f;
+        uint32 CameraShake = 0;
+        uint32 AggroSound = 0;
+        uint32 Phase50Model = 0;
+
+        std::string YellSpawn;
+        std::string YellAggro;
+        std::string YellPhase50;
+        std::string YellDeath;
+        std::string YellFlee;
+
+        bool SharedHealth = false;
+        bool PartnerOnly = false;
+        int8 RankOverride = -1;       // -1=Tier default, 0=Normal, 1=Elite, 2=RareElite, 3=Boss, 4=Rare
+        int8 EscortRankOverride = -1; // -1=Tier default, 0..4
+        float HealthMultOverride = 1.0f;
+        std::vector<std::string> PartnerIds;
+        std::vector<BountyEscortDef> InlinePartners;
+
+        std::vector<BountySpellDef> Spells;
+        std::vector<BountyEscortDef> Escorts;
+        std::vector<BountyDonorLootDef> DonorLoot;
+        std::vector<BountyBonusItemDef> BonusItems;
     };
 
     struct ZoneObjectiveState
@@ -247,14 +625,100 @@ namespace ObjConfig
     struct BountyState
     {
         bool Active = false;
+        bool IsSummonedCarrier = false;
+        uint8 Tier = 1;
         uint32 MapId = 0;
         uint32 ZoneId = 0;
         ObjectGuid TargetGuid;
         uint32 TargetEntry = 0;
+        uint8 AffixMask = 0;
+        std::string PresetId;
         std::string TargetName;
+        std::string TargetTitle;
+        uint64 ExpireMs = 0; // 0 = unlimited
         uint32 LastDist = 0;
         std::string LastDir = "-";
         uint32 LastHpPct = 100;
+        uint32 LastRemSec = 0;
+        bool InCombatGrace = false;
+        uint64 CouncilGroupId = 0;
+        uint8 CouncilAlive = 1;
+        uint8 CouncilTotal = 1;
+        bool CouncilShared = false;
+        std::vector<ObjectGuid> PartnerGuids;
+    };
+
+    struct ActiveBountyCreatureData
+    {
+        uint32 RefCount = 0;
+        bool IsSummonedCarrier = false;
+        uint32 CarrierEntry = 0;
+        uint8 Tier = 1;
+        uint8 AffixMask = 0;
+        uint64 ExpireMs = 0;
+        uint64 NextPulseMs = 0;
+        uint64 ShadowShroudUntilMs = 0;
+        bool Phase50Triggered = false;
+        uint32 OriginalDisplayId = 0;
+
+        std::string PresetId;
+        uint32 AggroSound = 0;
+        uint32 CameraShake = 0;
+        uint32 WeatherType = 0;
+        float WeatherGrade = 0.0f;
+        uint32 Phase50Model = 0;
+        std::string YellAggro;
+        std::string YellPhase50;
+        std::string YellDeath;
+        std::string YellFlee;
+
+        std::vector<uint32> AppliedAuras;
+        std::vector<BountySpellDef> Spells;
+        std::vector<BountyDonorLootDef> DonorLoot;
+        std::vector<BountyBonusItemDef> BonusItems;
+        uint64 CouncilGroupId = 0;
+        uint8 CouncilSize = 1;
+        std::vector<ObjectGuid> EscortGuids;
+        std::vector<uint32> EscortCarrierEntries;
+    };
+
+    struct CouncilGroupState
+    {
+        uint64 GroupId = 0;
+        bool SharedHealth = false;
+        bool Rewarded = false;
+        uint8 Tier = 2;
+        uint8 AffixMask = 0;
+        std::string DisplayName;
+        std::vector<ObjectGuid> BossGuids;
+        std::vector<ObjectGuid> EscortGuids;
+        std::vector<BountyDonorLootDef> DonorLoot;
+        std::vector<BountyBonusItemDef> BonusItems;
+    };
+
+    struct NativeTemplateBackup
+    {
+        std::string Name;
+        std::string SubName;
+        uint32 Type = 0;
+        uint32 Rank = 0;
+        uint32 TypeFlags = 0;
+        uint8 MinLevel = 1;
+        uint8 MaxLevel = 1;
+        uint32 Expansion = 0;
+        float ModHealth = 1.0f;
+        float ModHealthExtra = 1.0f;
+        float DamageMod = 1.0f;
+        uint32 BaseAttackTime = 2000;
+        uint32 UnitClass = 1;
+        uint32 Faction = 0;
+        uint32 UnitFlags = 0;
+    };
+
+    struct NativeLocaleBackup
+    {
+        std::vector<std::string> Name;
+        std::vector<std::string> Title;
     };
 
     struct InstanceObjectiveState
@@ -273,7 +737,7 @@ namespace ObjConfig
     struct DailyContractState
     {
         uint8 Kind = DAILY_SLAY_ANY;
-        uint32 Param = 0; // CreatureType ID for DAILY_SLAY_TYPE
+        uint32 Param = 0;
         uint32 Progress = 0;
         uint32 Goal = 20;
         bool Completed = false;
@@ -288,6 +752,7 @@ namespace ObjConfig
         std::vector<DailyContractState> Dailies;
         uint64 DailyDaySeed = 0;
         uint32 DailyRerollNonce = 0;
+        uint64 NextAutoSpawnMs = 0;
         std::unordered_set<uint32> CompletedInstanceIds;
 
         // Session stats
@@ -303,13 +768,16 @@ namespace ObjConfig
 
     std::shared_mutex ConfigMutex;
     std::mutex StateMutex;
+    std::mutex TemplateBackupMutex;
     std::mutex AddonMutex;
+    std::atomic<bool> WorldStarted(false);
 
     // Master & Addon
     bool Enable = true;
     bool AddonSync = true;
     bool AnnounceChat = true;
     bool AutoGenerateOnEnter = true;
+    std::string BountiesDir = "configs/modules/objectives/bounties";
 
     // 5 Objective Systems
     bool ZoneEnable = true;
@@ -318,28 +786,55 @@ namespace ObjConfig
     bool RaidEnable = true;
     bool DailyEnable = true;
 
-    // Goals & Tuning
+    // Zone Goals
     uint32 ZoneKillCount = 12;
     uint32 ZoneEliteCount = 4;
     uint32 ZoneEliteChancePct = 25;
 
+    // Bounty Nemesis System (v2.0.0)
+    uint32 BountySpawnMode = 1;            // 0 = Promote Existing Mob, 1 = TempSummon Nemesis Carrier (default)
+    bool BountyNeutralUntilAttacked = true;
+    bool BountyEscortsEnable = true;
+    bool BountyAllowInInstances = false;   // Optional neutral Intruder Lieutenant in Dungeons/Raids (OFF by default)
+    bool BountyWorldAnnounceT3 = true;
     uint32 BountyScanRadius = 250;
-    uint32 BountyDmgPct = 15;
-    uint32 BountyRedPct = 15;
     uint32 BountyAuraSpellId = 46231;
+    uint32 BountyMaxHitPctHP = 35;         // Anti-OS cap per single hit/spell on players (% of target MaxHP, 0 = off)
 
+    // Auto-Spawn World Events (0 = manual / on-demand only)
+    uint32 BountyAutoSpawnIntervalSec = 0;
+    uint32 BountyAutoSpawnChancePct = 35;
+
+    // 3 Bounty Tiers (1=Lieutenant, 2=Champion, 3=Nemesis)
+    uint32 TierWeight[4]      = { 0, 55, 30, 15 };
+    uint32 TierDurationSec[4] = { 0, 480, 600, 900 };
+    uint32 TierDmgPct[4]      = { 0, 10, 20, 35 };
+    uint32 TierRedPct[4]      = { 0, 15, 30, 45 };
+    uint32 TierGold[4]        = { 0, 35, 65, 120 };
+    uint32 TierEmblems[4]     = { 0, 1,  3,  5 };
+    uint32 TierRank[4]        = { 0, 1,  2,  3 };       // 0=Normal, 1=Elite, 2=RareElite, 3=Boss, 4=Rare
+    uint32 TierEscortRank[4]  = { 0, 0,  1,  1 };
+    float  TierHealthMod[4]   = { 1.0f, 1.5f, 2.5f, 4.0f };
+    float  TierDamageMod[4]   = { 1.0f, 1.15f, 1.35f, 1.65f };
+
+    // Wanted Bounty Champion Affixes
+    bool BountyAffixesEnable = true;
+    uint32 BountyAffixesCount = 1;
+    uint8 BountyAffixesPoolMask = BAFX_ALL_MASK;
+    uint32 BountyAffixRewardBonusPct = 25;
+    uint32 BountyAffixBonusEmblems = 1;
+
+    // Instance & Daily goals
     uint32 DungeonTrashCount = 20;
     uint32 DungeonBossCount = 2;
     uint32 RaidBossCount = 3;
     uint32 DailyCount = 3;
 
     // Rewards
-    uint32 EmblemItemId = 49426; // Emblem of Frost (0 = disable emblem rewards)
+    uint32 EmblemItemId = 49426;
     bool RewardXPEnable = true;
     uint32 ZoneGold = 25;
     uint32 ZoneEmblems = 1;
-    uint32 BountyGold = 40;
-    uint32 BountyEmblems = 2;
     uint32 DungeonGold = 60;
     uint32 DungeonEmblems = 3;
     uint32 RaidGold = 120;
@@ -353,10 +848,30 @@ namespace ObjConfig
     uint32 StreakMax = 5;
 
     std::set<uint32> ExcludedMaps;
+    std::set<uint32> ExcludedZones; // Starter zones / capitals protected from auto-spawn
+
+    // Loaded Community & Built-In Bounty Presets (protected by ConfigMutex)
+    std::vector<BountyPresetDef> Presets;
+    std::unordered_map<std::string, BountyPresetDef> PresetsById;
+
+    // Unused RAM Carrier Pools (protected by StateMutex)
+    std::vector<uint32> CarrierPool[4]; // [0]=Escort, [1]=Tier1, [2]=Tier2, [3]=Tier3
+    std::unordered_set<uint32> LeasedCarriers;
+    std::unordered_map<uint32, uint32> CarrierRefCounts;
+    std::unordered_map<uint64, uint32> GuidCarrierEntry;
+
+    // Native RAM Template Backups (protected by TemplateBackupMutex)
+    std::unordered_map<uint32, NativeTemplateBackup> NativeTemplates;
+    std::unordered_map<uint32, NativeLocaleBackup> NativeLocales;
 
     // Runtime state (protected strictly by StateMutex)
     std::unordered_map<uint64, PlayerObjectivesData> PlayerStates;
-    std::unordered_map<uint64, uint32> ActiveBountyRefCount;
+    std::unordered_map<uint64, ActiveBountyCreatureData> ActiveBounties;
+    std::unordered_map<uint64, uint64> UnitVenomUntilMs;
+    std::unordered_map<uint64, ObjectGuid> EscortToBossGuid;
+    std::unordered_map<uint64, CouncilGroupState> CouncilGroups;
+    std::unordered_map<uint64, uint64> CreatureToCouncilId;
+    uint64 NextCouncilGroupId = 1;
 
     // Subscribed human addon clients (protected strictly by AddonMutex)
     std::unordered_map<uint64, ObjectGuid> AddonSubscribers;
@@ -366,9 +881,1318 @@ namespace ObjConfig
 static void SendAddonAllSync(Player* player);
 static void SendAddonObjectivesSync(Player* player);
 static void BroadcastAddonConfigToAll();
-static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone);
+static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 requestedTier = 0, std::string const& requestedPreset = "");
 static void TryStartZoneObjectiveForPlayer(Player* player, bool forceNew);
 static void TryStartInstanceObjectiveForPlayer(Player* player);
+static void TickActiveBountyAffixMechanics(Creature* target, Map* map);
+
+//==================================================================================================
+// Bounty Affix Helpers
+//==================================================================================================
+
+static uint8 ParseBountyAffixToken(std::string const& tok)
+{
+    std::string k = ToLowerCopy(TrimCopy(tok));
+    if (k == "flamebound" || k == "flame" || k == "fire" || k == "1")    return ObjConfig::BAFX_FLAMEBOUND;
+    if (k == "frostborn" || k == "frost" || k == "2")                    return ObjConfig::BAFX_FROSTBORN;
+    if (k == "thornguard" || k == "thorn" || k == "thorns" || k == "3")  return ObjConfig::BAFX_THORNGUARD;
+    if (k == "stormcaller" || k == "storm" || k == "4")                  return ObjConfig::BAFX_STORMCALLER;
+    if (k == "shadowveil" || k == "shadow" || k == "5")                  return ObjConfig::BAFX_SHADOWVEIL;
+    if (k == "venomous" || k == "venom" || k == "6")                     return ObjConfig::BAFX_VENOMOUS;
+    return ObjConfig::BAFX_NONE;
+}
+
+static uint8 ParseBountyAffixPool(std::string const& str)
+{
+    std::string low = ToLowerCopy(TrimCopy(str));
+    if (low.empty() || low == "all")
+        return ObjConfig::BAFX_ALL_MASK;
+    if (low == "none" || low == "off" || low == "0")
+        return ObjConfig::BAFX_NONE;
+
+    uint8 mask = 0;
+    std::stringstream ss(str);
+    std::string item;
+    while (std::getline(ss, item, ','))
+    {
+        std::stringstream ss2(item);
+        std::string sub;
+        while (ss2 >> sub)
+            mask |= ParseBountyAffixToken(sub);
+    }
+    return mask;
+}
+
+static uint32 CountBountyAffixBits(uint8 mask)
+{
+    uint32 n = 0;
+    for (uint8 i = 0; i < 6; ++i)
+        if ((mask & static_cast<uint8>(1u << i)) != 0)
+            ++n;
+    return n;
+}
+
+static std::string FormatBountyAffixNames(uint8 mask)
+{
+    if (mask == 0)
+        return "";
+
+    static const std::pair<uint8, char const*> names[] = {
+        { ObjConfig::BAFX_FLAMEBOUND,  "Flamebound"  },
+        { ObjConfig::BAFX_FROSTBORN,   "Frostborn"   },
+        { ObjConfig::BAFX_THORNGUARD,  "Thornguard"  },
+        { ObjConfig::BAFX_STORMCALLER, "Stormcaller" },
+        { ObjConfig::BAFX_SHADOWVEIL,  "Shadowveil"  },
+        { ObjConfig::BAFX_VENOMOUS,    "Venomous"    },
+    };
+
+    std::string out;
+    for (auto const& kv : names)
+    {
+        if ((mask & kv.first) != 0)
+        {
+            if (!out.empty()) out += ", ";
+            out += kv.second;
+        }
+    }
+    return out;
+}
+
+static uint32 GetBountyAffixAuraSpell(uint8 bit)
+{
+    switch (bit)
+    {
+        case ObjConfig::BAFX_FLAMEBOUND:  return 46231u;
+        case ObjConfig::BAFX_FROSTBORN:   return 12544u;
+        case ObjConfig::BAFX_THORNGUARD:  return 467u;  
+        case ObjConfig::BAFX_STORMCALLER: return 23511u;
+        case ObjConfig::BAFX_SHADOWVEIL:  return 16567u;
+        case ObjConfig::BAFX_VENOMOUS:    return 33902u;
+        default:                          return 0u;
+    }
+}
+
+static uint8 RollBountyAffixes(uint8 poolMask, uint32 count)
+{
+    if (poolMask == 0 || count == 0)
+        return 0;
+
+    std::vector<uint8> bits;
+    for (uint8 i = 0; i < 6; ++i)
+    {
+        uint8 b = static_cast<uint8>(1u << i);
+        if ((poolMask & b) != 0)
+            bits.push_back(b);
+    }
+
+    if (bits.empty())
+        return 0;
+
+    for (size_t i = bits.size(); i > 1; --i)
+    {
+        size_t j = urand(0, static_cast<uint32>(i - 1));
+        std::swap(bits[i - 1], bits[j]);
+    }
+
+    uint8 result = 0;
+    uint32 target = std::min<uint32>(count, static_cast<uint32>(bits.size()));
+    for (uint32 i = 0; i < target; ++i)
+        result |= bits[i];
+    return result;
+}
+
+static char const* GetTierLabel(uint8 tier)
+{
+    if (tier == 3) return "Nemesis";
+    if (tier == 2) return "Champion";
+    return "Lieutenant";
+}
+
+//==================================================================================================
+// Carrier Shell Pool (100% RAM-Only, Zero SQL) & Live Template Patch / Restore
+//==================================================================================================
+
+static void BuildCarrierPoolsInRAM()
+{
+    std::unordered_set<uint32> spawnedEntries;
+    {
+        auto const& allData = sObjectMgr->GetAllCreatureData();
+        for (auto const& kv : allData)
+        {
+            uint32 e = GetCreatureDataEntrySafe(kv.second);
+            if (e > 0)
+                spawnedEntries.insert(e);
+        }
+    }
+
+    auto&& templatesStore = sObjectMgr->GetCreatureTemplates();
+    auto const* templatesPtr = [&]()
+    {
+        if constexpr (std::is_pointer_v<std::remove_reference_t<decltype(templatesStore)>>)
+            return templatesStore;
+        else
+            return &templatesStore;
+    }();
+
+    if (!templatesPtr)
+        return;
+
+    // Strictly select clean unused normal (rank 0) shells with safe DamageModifier & ModHealth
+    // so we NEVER lease an unused 25H raid boss or scripted one-shot NPC with 500x damage!
+    std::vector<uint32> cleanCandidates;
+    constexpr uint32 SAFE_UNIT_FLAGS2 = 0x00000800u; // UNIT_FLAG2_REGENERATE_POWER (default in ACDB)
+
+    for (auto const& kv : *templatesPtr)
+    {
+        uint32 entry = kv.first;
+        CreatureTemplate const& tpl = kv.second;
+
+        if (entry < 100u || spawnedEntries.count(entry) > 0)
+            continue;
+        if (tpl.rank != 0u || tpl.ScriptID != 0 || !tpl.AIName.empty())
+            continue;
+        if (tpl.npcflag != 0 || (tpl.flags_extra & 0x00008082u) != 0)
+            continue;
+        if ((tpl.unit_flags & (UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE)) != 0)
+            continue;
+        if ((tpl.unit_flags2 & ~SAFE_UNIT_FLAGS2) != 0)
+            continue;
+        if (GetSchoolImmuneMaskSafe(tpl) != 0)
+            continue;
+        if (tpl.ModHealth < 0.5f || tpl.ModHealth > 2.5f)
+            continue;
+        if (GetModHealthExtraSafe(tpl) > 1.5f)
+            continue;
+        float dmgMod = GetDamageModSafe(tpl);
+        if (dmgMod <= 0.0f || dmgMod > 2.5f)
+            continue;
+        uint32 atkTime = GetBaseAttackTimeSafe(tpl);
+        if (atkTime > 0u && atkTime < 1500u)
+            continue;
+        if (tpl.type == CREATURE_TYPE_CRITTER || tpl.type == CREATURE_TYPE_TOTEM ||
+            tpl.type == CREATURE_TYPE_NON_COMBAT_PET || tpl.type == CREATURE_TYPE_GAS_CLOUD)
+            continue;
+        if (tpl.minlevel == 0 || tpl.minlevel > 80 || tpl.maxlevel < tpl.minlevel)
+            continue;
+        if (!tpl.GetModelByIdx(0) || tpl.GetModelByIdx(0)->CreatureDisplayID == 0)
+            continue;
+
+        cleanCandidates.push_back(entry);
+        if (cleanCandidates.size() >= 144u)
+            break;
+    }
+
+    std::vector<uint32> pools[4];
+    size_t idx = 0;
+    size_t caps[4] = { 48u, 32u, 32u, 32u };
+    for (int b = 0; b < 4; ++b)
+    {
+        while (pools[b].size() < caps[b] && idx < cleanCandidates.size())
+            pools[b].push_back(cleanCandidates[idx++]);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+        for (int i = 0; i < 4; ++i)
+            ObjConfig::CarrierPool[i] = std::move(pools[i]);
+    }
+
+    LOG_INFO("module", "[GlobalScalingObjectives] Built RAM Nemesis Carrier Pools (zero SQL, clean rank-0 shells) -> Escort: {} | T1: {} | T2: {} | T3: {}",
+        ObjConfig::CarrierPool[0].size(), ObjConfig::CarrierPool[1].size(),
+        ObjConfig::CarrierPool[2].size(), ObjConfig::CarrierPool[3].size());
+}
+
+static uint32 LeaseCarrierEntry(uint8 preferredBucket)
+{
+    std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+    uint8 order[4] = { preferredBucket, 1, 2, 0 };
+    if (preferredBucket == 3)
+    {
+        order[0] = 3; order[1] = 2; order[2] = 1; order[3] = 0;
+    }
+    for (uint8 b : order)
+    {
+        if (b > 3) continue;
+        for (uint32 entry : ObjConfig::CarrierPool[b])
+        {
+            if (ObjConfig::LeasedCarriers.insert(entry).second)
+                return entry;
+        }
+    }
+    return 0u;
+}
+
+static void PatchCarrierTemplateInRAM(
+    uint32 entry,
+    std::string const& name,
+    std::string const& title,
+    uint32 creatureType,
+    uint8 targetRank,
+    uint8 refLevel,
+    bool isEscort,
+    bool useNeutral,
+    float targetModHp,
+    float targetDmgMod)
+{
+    CreatureTemplate const* cInfo = sObjectMgr->GetCreatureTemplate(entry);
+    if (!cInfo)
+        return;
+
+    std::lock_guard<std::mutex> tplLock(ObjConfig::TemplateBackupMutex);
+    if (ObjConfig::NativeTemplates.find(entry) == ObjConfig::NativeTemplates.end())
+    {
+        ObjConfig::NativeTemplateBackup bk;
+        bk.Name           = cInfo->Name;
+        bk.SubName        = cInfo->SubName;
+        bk.Type           = cInfo->type;
+        bk.Rank           = cInfo->rank;
+        bk.TypeFlags      = cInfo->type_flags;
+        bk.MinLevel       = cInfo->minlevel;
+        bk.MaxLevel       = cInfo->maxlevel;
+        bk.Expansion      = cInfo->expansion;
+        bk.ModHealth      = cInfo->ModHealth;
+        bk.ModHealthExtra = GetModHealthExtraSafe(*cInfo);
+        bk.DamageMod      = GetDamageModSafe(*cInfo);
+        bk.BaseAttackTime = GetBaseAttackTimeSafe(*cInfo);
+        bk.UnitClass      = GetUnitClassSafe(*cInfo);
+        bk.Faction        = cInfo->faction;
+        bk.UnitFlags      = cInfo->unit_flags;
+        ObjConfig::NativeTemplates[entry] = std::move(bk);
+    }
+
+    uint8 clampedLvl  = std::clamp<uint8>(refLevel, 1u, 80u);
+    uint8 clampedRank = std::min<uint8>(targetRank, 4u);
+    uint8 lvlBonus    = 0u;
+    if (!isEscort)
+    {
+        if (clampedRank == 3u)                           lvlBonus = 3u;
+        else if (clampedRank == 2u)                      lvlBonus = 2u;
+        else if (clampedRank == 1u || clampedRank == 4u) lvlBonus = 1u;
+    }
+
+    uint8 finalLvl   = static_cast<uint8>(std::min<uint32>(83u, static_cast<uint32>(clampedLvl) + lvlBonus));
+    uint32 targetExp = (clampedLvl > 70u) ? 2u : ((clampedLvl > 60u) ? 1u : 0u);
+
+    CreatureTemplate* mut = const_cast<CreatureTemplate*>(cInfo);
+    if (!name.empty())
+        mut->Name = name;
+    mut->SubName    = title;
+    if (creatureType >= 1u && creatureType <= 13u)
+        mut->type = creatureType;
+    mut->rank       = clampedRank;
+    mut->minlevel   = static_cast<decltype(mut->minlevel)>(finalLvl);
+    mut->maxlevel   = static_cast<decltype(mut->maxlevel)>(finalLvl);
+    mut->expansion  = static_cast<decltype(mut->expansion)>(targetExp);
+    mut->ModHealth  = std::clamp(targetModHp, 0.5f, 50.0f);
+    SetModHealthExtraSafe(*mut, 1.0f);
+    SetDamageModSafe(*mut, std::clamp(targetDmgMod, 0.25f, 10.0f));
+    SetBaseAttackTimeSafe(*mut, 2000u);
+    SetUnitClassSafe(*mut, 1u);
+    // Patch faction & UNIT_FLAG_IMMUNE_TO_NPC (0x200) BEFORE SummonCreature so wild mobs never aggro on spawn!
+    mut->faction    = useNeutral ? 7u : 14u;
+    mut->unit_flags = (cInfo->unit_flags & ~0x02060186u) | 0x00000200u;
+
+    if (clampedRank == 3u)
+        mut->type_flags |= 0x00000004u;
+    else
+        mut->type_flags &= ~0x00000004u;
+
+    if (CreatureLocale const* cl = sObjectMgr->GetCreatureLocale(entry))
+    {
+        if (ObjConfig::NativeLocales.find(entry) == ObjConfig::NativeLocales.end())
+            ObjConfig::NativeLocales[entry] = { cl->Name, cl->Title };
+
+        CreatureLocale* mutLoc = const_cast<CreatureLocale*>(cl);
+        for (std::string& locN : mutLoc->Name)
+            if (!locN.empty() && !name.empty())
+                locN = name;
+        for (std::string& locT : mutLoc->Title)
+            locT = title;
+    }
+}
+
+static void RestoreAndReleaseCarrierEntry(uint32 entry)
+{
+    if (entry == 0)
+        return;
+
+    {
+        std::lock_guard<std::mutex> tplLock(ObjConfig::TemplateBackupMutex);
+        auto it = ObjConfig::NativeTemplates.find(entry);
+        if (it != ObjConfig::NativeTemplates.end())
+        {
+            if (CreatureTemplate const* cInfo = sObjectMgr->GetCreatureTemplate(entry))
+            {
+                CreatureTemplate* mut = const_cast<CreatureTemplate*>(cInfo);
+                mut->Name       = it->second.Name;
+                mut->SubName    = it->second.SubName;
+                mut->type       = it->second.Type;
+                mut->rank       = it->second.Rank;
+                mut->type_flags = it->second.TypeFlags;
+                mut->minlevel   = static_cast<decltype(mut->minlevel)>(it->second.MinLevel);
+                mut->maxlevel   = static_cast<decltype(mut->maxlevel)>(it->second.MaxLevel);
+                mut->expansion  = static_cast<decltype(mut->expansion)>(it->second.Expansion);
+                mut->ModHealth  = it->second.ModHealth;
+                SetModHealthExtraSafe(*mut, it->second.ModHealthExtra);
+                SetDamageModSafe(*mut, it->second.DamageMod);
+                SetBaseAttackTimeSafe(*mut, it->second.BaseAttackTime);
+                SetUnitClassSafe(*mut, it->second.UnitClass);
+                mut->faction    = it->second.Faction;
+                mut->unit_flags = it->second.UnitFlags;
+            }
+            ObjConfig::NativeTemplates.erase(it);
+        }
+
+        auto itLoc = ObjConfig::NativeLocales.find(entry);
+        if (itLoc != ObjConfig::NativeLocales.end())
+        {
+            if (CreatureLocale const* cl = sObjectMgr->GetCreatureLocale(entry))
+            {
+                CreatureLocale* mutLoc = const_cast<CreatureLocale*>(cl);
+                mutLoc->Name  = itLoc->second.Name;
+                mutLoc->Title = itLoc->second.Title;
+            }
+            ObjConfig::NativeLocales.erase(itLoc);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+        ObjConfig::CarrierRefCounts.erase(entry);
+        ObjConfig::LeasedCarriers.erase(entry);
+    }
+}
+
+static void TrackSummonedCarrierGuid(uint64 rawGuid, uint32 carrierEntry)
+{
+    if (carrierEntry == 0)
+        return;
+    std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+    ObjConfig::GuidCarrierEntry[rawGuid] = carrierEntry;
+    ++ObjConfig::CarrierRefCounts[carrierEntry];
+}
+
+static bool IsTrackedSummonedCarrier(uint64 rawGuid)
+{
+    std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+    return ObjConfig::GuidCarrierEntry.count(rawGuid) > 0;
+}
+
+static void ReleaseCarrierByGuid(uint64 rawGuid)
+{
+    uint32 entryToRestore = 0;
+    {
+        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+        auto itG = ObjConfig::GuidCarrierEntry.find(rawGuid);
+        if (itG == ObjConfig::GuidCarrierEntry.end())
+            return;
+
+        uint32 carrierEntry = itG->second;
+        ObjConfig::GuidCarrierEntry.erase(itG);
+
+        auto itR = ObjConfig::CarrierRefCounts.find(carrierEntry);
+        if (itR == ObjConfig::CarrierRefCounts.end() || itR->second <= 1u)
+        {
+            if (itR != ObjConfig::CarrierRefCounts.end())
+                ObjConfig::CarrierRefCounts.erase(itR);
+            entryToRestore = carrierEntry;
+        }
+        else
+        {
+            --itR->second;
+        }
+    }
+
+    if (entryToRestore > 0)
+        RestoreAndReleaseCarrierEntry(entryToRestore);
+}
+
+static void BroadcastCarrierQueryToNearby(Creature* creature)
+{
+    if (!creature || !creature->IsInWorld())
+        return;
+    Map* map = creature->FindMap();
+    if (!map)
+        return;
+
+    uint32 entry = creature->GetEntry();
+    CreatureTemplate const* ci = sObjectMgr->GetCreatureTemplate(entry);
+    if (!ci)
+        return;
+
+    auto const& players = map->GetPlayers();
+    for (auto itr = players.begin(); itr != players.end(); ++itr)
+    {
+        Player* p = itr->GetSource();
+        if (!p || !p->IsInWorld() || !p->GetSession() || IsLikelyBotPlayer(p))
+            continue;
+        if (!creature->IsWithinDistInMap(p, 250.0f))
+            continue;
+
+        WorldPacket pkt = BuildCreatureQueryPacket(ci, entry, p->GetSession()->GetSessionDbLocaleIndex());
+        p->GetSession()->SendPacket(&pkt);
+    }
+}
+
+//==================================================================================================
+// Community .ini Bounty Preset Exporter & Recursive Loader
+//==================================================================================================
+
+static uint32 ExportDefaultBountyPresets(std::string const& baseDir, bool forceOverwrite)
+{
+    struct BuiltinFile
+    {
+        char const* RelPath;
+        char const* Content;
+    };
+
+    static const BuiltinFile files[] = {
+        {
+            "vanilla/ahn_qiraj_sands.ini",
+            "# Ahn'Qiraj & Shifting Sands Bounty Presets (Vanilla - Kalimdor)\n"
+            "[Khepri_Ra]\n"
+            "Enabled      = 1\n"
+            "Tier         = 3\n"
+            "Weight       = 100\n"
+            "Maps         = 1\n"
+            "Zones        = all\n"
+            "Name         = Khepri-Ra\n"
+            "Title        = Herald of the Shifting Sands\n"
+            "Model        = e15339\n"
+            "Scale        = 0.75\n"
+            "WeaponMode   = 2\n"
+            "CreatureType = 5\n"
+            "Aura         = 46231\n"
+            "Weather      = 3 0.9\n"
+            "CameraShake  = 65\n"
+            "AggroSound   = 8580\n"
+            "YellSpawn    = The sands of Ahn'Qiraj stir once more! Kneel before the Shifting Empire!\n"
+            "YellAggro    = Mortals dare trespass upon eternal stone?\n"
+            "YellPhase50  = Behold the wrath of the Qiraji!\n"
+            "YellDeath    = The desert... claims its own...\n"
+            "YellFlee     = Your time has run out. The sands shall swallow you another day!\n"
+            "Spells       = 16727 12000 100 0 18 1, 20741 15000 75 2 54 1, 8599 0 35 1 15 1\n"
+            "Escorts      = 2 e15246 0.70 Obsidian Sentinel|Guard of Khepri-Ra\n"
+            "DonorLoot    = 15339 100 2\n"
+            "BonusItems   = 49426 2 100\n"
+            "\n"
+            "[Sandstalker_Vex]\n"
+            "Enabled      = 1\n"
+            "Tier         = 1\n"
+            "Weight       = 100\n"
+            "Maps         = 1\n"
+            "Zones        = all\n"
+            "Name         = Sandstalker Vex\n"
+            "Title        = Qiraji Scout\n"
+            "Model        = e15246\n"
+            "Scale        = 0.75\n"
+            "WeaponMode   = 2\n"
+            "CreatureType = 5\n"
+            "Aura         = 33902\n"
+            "YellSpawn    = A Qiraji scout emerges from beneath the dunes!\n"
+            "YellAggro    = The hive demands blood!\n"
+            "YellDeath    = The swarm... will remember...\n"
+            "YellFlee     = Returning to the sands...\n"
+            "Spells       = 15496 9000 100 0 18 1\n"
+            "Escorts      = 1 e15316 0.85 Silithid Skitterer|Swarm Escort\n"
+            "DonorLoot    = 15246 50 1\n"
+        },
+        {
+            "vanilla/scarlet_crusade.ini",
+            "# Scarlet Crusade Bounty Presets (Vanilla - Eastern Kingdoms)\n"
+            "[Inquisitor_Valen]\n"
+            "Enabled      = 1\n"
+            "Tier         = 2\n"
+            "Weight       = 100\n"
+            "Maps         = 0\n"
+            "Zones        = all\n"
+            "Name         = Inquisitor Valen\n"
+            "Title        = Crimson Purifier\n"
+            "Model        = e3976\n"
+            "Scale        = 1.15\n"
+            "WeaponMode   = 2\n"
+            "CreatureType = 7\n"
+            "Aura         = 23511\n"
+            "Weather      = 1 0.7\n"
+            "AggroSound   = 5835\n"
+            "YellSpawn    = By the Light of the Crusade, the tainted shall be purged!\n"
+            "YellAggro    = Heretics! Face the judgment of the Scarlet Flame!\n"
+            "YellPhase50  = The Light grants me strength!\n"
+            "YellDeath    = My crusade... is unfinished...\n"
+            "YellFlee     = The Crusade withdraws to strike again!\n"
+            "Spells       = 27577 14000 100 2 0 1, 15589 12000 80 1 37 1\n"
+            "Escorts      = 2 e4295 1.0 Scarlet Zealot|Inquisitor's Guard\n"
+            "DonorLoot    = 3977 75 1\n"
+            "\n"
+            "[Zealot_Vanguard]\n"
+            "Enabled      = 1\n"
+            "Tier         = 1\n"
+            "Weight       = 100\n"
+            "Maps         = 0\n"
+            "Zones        = all\n"
+            "Name         = Captain Renwick\n"
+            "Title        = Scarlet Outrider\n"
+            "Model        = e4302\n"
+            "Scale        = 1.10\n"
+            "WeaponMode   = 2\n"
+            "CreatureType = 7\n"
+            "YellSpawn    = A Scarlet patrol leader has been spotted nearby!\n"
+            "YellAggro    = For the Scarlet Crusade!\n"
+            "YellDeath    = Light... forgive me...\n"
+            "YellFlee     = Fall back! Sound the retreat!\n"
+            "Spells       = 15496 10000 100 0 18 1\n"
+            "Escorts      = 1 e4295 0.95 Scarlet Sentry|Patrol Escort\n"
+        },
+        {
+            "vanilla/blackrock_flame.ini",
+            "# Blackrock & Molten Core Bounty Presets (Vanilla - Eastern Kingdoms)\n"
+            "[Pyrelord_Ignis]\n"
+            "Enabled      = 1\n"
+            "Tier         = 3\n"
+            "Weight       = 100\n"
+            "Maps         = 0\n"
+            "Zones        = all\n"
+            "Name         = Pyrelord Ignis\n"
+            "Title        = Scion of Ragnaros\n"
+            "Model        = e12056\n"
+            "Scale        = 0.85\n"
+            "WeaponMode   = 1\n"
+            "CreatureType = 4\n"
+            "Aura         = 46231\n"
+            "CameraShake  = 65\n"
+            "AggroSound   = 8046\n"
+            "Phase50Model = 10469\n"
+            "YellSpawn    = The core erupts! Ash and flame shall consume this land!\n"
+            "YellAggro    = Burn, insects! Feed the eternal fire!\n"
+            "YellPhase50  = Feel the true heat of Blackrock!\n"
+            "YellDeath    = The flame... fades...\n"
+            "YellFlee     = Back to the molten depths!\n"
+            "Spells       = 23462 11000 100 1 54 1, 38836 14000 70 0 15 1, 8599 0 30 1 15 1\n"
+            "Escorts      = 2 e11667 0.80 Ember Hound|Cinder Escort\n"
+            "DonorLoot    = 12056 100 2\n"
+            "BonusItems   = 49426 2 100\n"
+            "\n"
+            "[Cinder_Warden]\n"
+            "Enabled      = 1\n"
+            "Tier         = 2\n"
+            "Weight       = 100\n"
+            "Maps         = 0\n"
+            "Zones        = all\n"
+            "Name         = Cinder Warden Kor\n"
+            "Title        = Molten Enforcer\n"
+            "Model        = e9017\n"
+            "Scale        = 0.90\n"
+            "WeaponMode   = 1\n"
+            "CreatureType = 4\n"
+            "Aura         = 46231\n"
+            "YellSpawn    = A blazing elemental warden materializes nearby!\n"
+            "YellAggro    = None shall quench the forge!\n"
+            "YellDeath    = Extinguished...\n"
+            "YellFlee     = The embers disperse...\n"
+            "Spells       = 23462 12000 100 1 54 1, 16727 15000 80 0 64 1\n"
+            "Escorts      = 2 e11668 0.85 Fire Spawn|Molten Escort\n"
+            "DonorLoot    = 9017 75 1\n"
+        },
+        {
+            "vanilla/scourge_plaguelands.ini",
+            "# Scourge Bounty Presets (Vanilla - Eastern Kingdoms & Kalimdor)\n"
+            "[Dread_Lich_Malakor]\n"
+            "Enabled      = 1\n"
+            "Tier         = 3\n"
+            "Weight       = 100\n"
+            "Maps         = 0, 1\n"
+            "Zones        = all\n"
+            "Name         = Malakor the Undying\n"
+            "Title        = Dread Archlich\n"
+            "Model        = e15990\n"
+            "Scale        = 0.85\n"
+            "WeaponMode   = 1\n"
+            "CreatureType = 6\n"
+            "Aura         = 16567\n"
+            "Weather      = 2 0.85\n"
+            "CameraShake  = 64\n"
+            "AggroSound   = 8809\n"
+            "YellSpawn    = A chill of death sweeps the horizon! Malakor has arrived!\n"
+            "YellAggro    = Your souls will serve the Scourge for eternity!\n"
+            "YellPhase50  = Rise, servants of frost and bone!\n"
+            "YellDeath    = Impossible... death cannot claim me...\n"
+            "YellFlee     = The cold reclaims the night...\n"
+            "Spells       = 20741 11000 100 1 54 1, 15532 14000 80 1 54 1, 467 0 50 1 54 1\n"
+            "Escorts      = 2 e10406 0.90 Plagued Ghoul|Malakor's Thrall\n"
+            "DonorLoot    = 10440 100 2\n"
+            "BonusItems   = 49426 2 100\n"
+            "\n"
+            "[Plague_Reaper]\n"
+            "Enabled      = 1\n"
+            "Tier         = 1\n"
+            "Weight       = 100\n"
+            "Maps         = 0, 1\n"
+            "Zones        = all\n"
+            "Name         = Deathknight Morvain\n"
+            "Title        = Scourge Enforcer\n"
+            "Model        = e10440\n"
+            "Scale        = 1.05\n"
+            "WeaponMode   = 2\n"
+            "CreatureType = 6\n"
+            "Aura         = 16567\n"
+            "YellSpawn    = A Scourge Deathknight stalks the area!\n"
+            "YellAggro    = Suffer well!\n"
+            "YellDeath    = Finally... silence...\n"
+            "YellFlee     = Back into the shadows!\n"
+            "Spells       = 15496 10000 100 0 18 1\n"
+            "Escorts      = 1 e10411 0.95 Skeletal Soldier|Scourge Guard\n"
+        },
+        {
+            "tbc/burning_legion.ini",
+            "# Burning Legion & Outland Bounty Presets (TBC - Map 530)\n"
+            "[Overlord_Kazzar]\n"
+            "Enabled      = 1\n"
+            "Tier         = 3\n"
+            "Weight       = 100\n"
+            "Maps         = 530\n"
+            "Zones        = all\n"
+            "Name         = Overlord Kazzar\n"
+            "Title        = Doombringer of the Legion\n"
+            "Model        = e18728\n"
+            "Scale        = 0.70\n"
+            "WeaponMode   = 2\n"
+            "CreatureType = 3\n"
+            "Aura         = 46231\n"
+            "Weather      = 3 0.8\n"
+            "CameraShake  = 65\n"
+            "AggroSound   = 11332\n"
+            "YellSpawn    = The Legion's vanguard tears open the sky! Overlord Kazzar has come!\n"
+            "YellAggro    = All mortals will perish before the Burning Legion!\n"
+            "YellPhase50  = Feel the fury of Argus!\n"
+            "YellDeath    = The Legion... is endless...\n"
+            "YellFlee     = Back through the Twisting Nether!\n"
+            "Spells       = 20741 11000 100 1 54 1, 16727 14000 85 0 18 1, 8599 0 30 1 15 1\n"
+            "Escorts      = 2 e17256 0.85 Felguard Ravager|Legion Guard\n"
+            "DonorLoot    = 18728 100 2\n"
+            "BonusItems   = 49426 2 100\n"
+            "\n"
+            "[Fel_Houndmaster]\n"
+            "Enabled      = 1\n"
+            "Tier         = 2\n"
+            "Weight       = 100\n"
+            "Maps         = 530\n"
+            "Zones        = all\n"
+            "Name         = Wrath-Scryer Vaelor\n"
+            "Title        = Legion Warbringer\n"
+            "Model        = e20886\n"
+            "Scale        = 0.90\n"
+            "WeaponMode   = 2\n"
+            "CreatureType = 3\n"
+            "Aura         = 23511\n"
+            "YellSpawn    = A Wrath-Scryer of the Legion hunts in Outland!\n"
+            "YellAggro    = Your resistance is pathetic!\n"
+            "YellDeath    = Defeated... by worms...\n"
+            "YellFlee     = Retreating to the fel citadel!\n"
+            "Spells       = 27577 13000 100 2 0 1, 23462 12000 80 1 54 1\n"
+            "Escorts      = 2 e18852 0.90 Fel Stalker|Hound Escort\n"
+            "DonorLoot    = 20886 80 1\n"
+            "\n"
+            "[Legion_Vanguard]\n"
+            "Enabled      = 1\n"
+            "Tier         = 1\n"
+            "Weight       = 100\n"
+            "Maps         = 530\n"
+            "Zones        = all\n"
+            "Name         = Forgemaster Krul\n"
+            "Title        = Mo'arg Bruiser\n"
+            "Model        = e16943\n"
+            "Scale        = 0.95\n"
+            "WeaponMode   = 2\n"
+            "CreatureType = 3\n"
+            "YellSpawn    = A Mo'arg Forgemaster has been sighted nearby!\n"
+            "YellAggro    = Smash them to scrap!\n"
+            "YellDeath    = Systems... failing...\n"
+            "YellFlee     = Abandoning the forge!\n"
+            "Spells       = 15496 9500 100 0 18 1\n"
+            "Escorts      = 1 e18977 0.95 Fel Imp|Forge Assistant\n"
+        },
+        {
+            "wotlk/northrend_champions.ini",
+            "# Northrend & Icecrown Bounty Presets (WotLK - Map 571)\n"
+            "[Blood_Prince_Draven]\n"
+            "Enabled      = 1\n"
+            "Tier         = 3\n"
+            "Weight       = 100\n"
+            "Maps         = 571\n"
+            "Zones        = all\n"
+            "Name         = Prince Draven\n"
+            "Title        = San'layn Bloodlord\n"
+            "Model        = e23953\n"
+            "Scale        = 1.15\n"
+            "WeaponMode   = 2\n"
+            "CreatureType = 6\n"
+            "Aura         = 16567\n"
+            "Weather      = 2 0.9\n"
+            "CameraShake  = 64\n"
+            "YellSpawn    = The crimson moon rises! Prince Draven stalks Northrend!\n"
+            "YellAggro    = Your blood smells exquisite!\n"
+            "YellPhase50  = Savor the agony of the San'layn!\n"
+            "YellDeath    = My thirst... remains...\n"
+            "YellFlee     = Into the frozen mist...\n"
+            "Spells       = 20741 11000 100 1 54 1, 15532 14000 75 1 54 1, 467 0 50 1 54 1\n"
+            "Escorts      = 2 e24230 0.95 Crimson Acolyte|Blood Guard\n"
+            "DonorLoot    = 23953 100 2\n"
+            "BonusItems   = 49426 2 100\n"
+            "\n"
+            "[Thane_Skadi_Kin]\n"
+            "Enabled      = 1\n"
+            "Tier         = 2\n"
+            "Weight       = 100\n"
+            "Maps         = 571\n"
+            "Zones        = all\n"
+            "Name         = Thane Hrothgar\n"
+            "Title        = Stormforged Warlord\n"
+            "Model        = e26861\n"
+            "Scale        = 0.90\n"
+            "WeaponMode   = 2\n"
+            "CreatureType = 7\n"
+            "Aura         = 12544\n"
+            "Weather      = 2 0.7\n"
+            "YellSpawn    = A Vrykul Warlord issues a challenge across the tundra!\n"
+            "YellAggro    = Show me your mettle, weaklings!\n"
+            "YellPhase50  = By the Storm, I will break you!\n"
+            "YellDeath    = A worthy... death...\n"
+            "YellFlee     = We shall meet again in Valhalla!\n"
+            "Spells       = 15659 12000 100 2 53 1, 15589 13000 80 1 37 1\n"
+            "Escorts      = 2 e26683 0.95 Vrykul Berserker|Thane's Huskarl\n"
+            "DonorLoot    = 26861 80 1\n"
+            "\n"
+            "[Frost_Ravager]\n"
+            "Enabled      = 1\n"
+            "Tier         = 1\n"
+            "Weight       = 100\n"
+            "Maps         = 571\n"
+            "Zones        = all\n"
+            "Name         = Glacier Crusher\n"
+            "Title        = Frozen Colossus\n"
+            "Model        = e29375\n"
+            "Scale        = 0.80\n"
+            "WeaponMode   = 0\n"
+            "CreatureType = 5\n"
+            "Aura         = 12544\n"
+            "YellSpawn    = A massive Frost Giant lumbers into the region!\n"
+            "YellAggro    = Crush the little ones!\n"
+            "YellDeath    = Shattered...\n"
+            "YellFlee     = Returning to the peaks...\n"
+            "Spells       = 16727 12000 100 0 64 1\n"
+            "Escorts      = 1 e29370 0.85 Ice Shard|Frost Escort\n"
+        },
+        {
+             "community/README_CUSTOM_BOUNTIES.ini",
+             R"GSO_README(# ==============================================================================
+#  MOD-GLOBAL-SCALING-OBJECTIVES v2.1.0 - CUSTOM & COMMUNITY BOUNTY GUIDE
+# ==============================================================================
+#
+#  HOW IT WORKS (100% RAM-Only - ZERO SQL, ZERO MPQ, ZERO Server Restart!)
+#  -----------------------------------------------------------------------
+#  The module recursively scans EVERY `.ini` file inside:
+#      configs/modules/objectives/bounties/
+#  (including `vanilla/`, `tbc/`, `wotlk/`, `community/`, or any folder you add).
+#
+#  QUICK START (4 STEPS)
+#  ---------------------
+#  1. Create a new `.ini` file in `community/` (e.g. `community/my_pack.ini`).
+#  2. Copy one of the templates below, remove the leading `#`, and customize.
+#  3. Run `.gsobj reload` in-game (or click "Reload .ini Packs" in `/gsobj`).
+#  4. Test immediately anywhere with: `.gsobj bounty <Your_Section_ID>`
+#
+#  SYNTAX RULES
+#  ------------
+#  * Every bounty starts with a unique header: `[My_Boss_ID]` (avoid spaces).
+#  * Comments start with `#` ANYWHERE on a line (do not use `#` inside texts).
+#  * Avoid commas `,` inside `Escorts` or `Partner` names/titles.
+#
+#  USEFUL GM COMMANDS TO FIND IDS
+#  ------------------------------
+#  * Map ID & Zone ID : .gps
+#  * Creature EntryID : .lookup creature <name>   |  .npc info (target mob)
+#  * Spell / Item ID  : .lookup spell <name>      |  .lookup item <name>
+#
+# ==============================================================================
+#  COMPLETE KEY REFERENCE
+# ==============================================================================
+#
+#  --- 1. IDENTITY, TIER, RANK & SPAWN RULES ---
+#  Enabled      = 1 | 0          (1 = active, 0 = ignored)
+#  Tier         = 1 | 2 | 3      (1=Lieutenant Solo, 2=Champion, 3=Nemesis World)
+#  Weight       = 0..10000       (spawn probability; 0 = manual/partner only)
+#  Maps         = all  OR  0, 1, 530, 571
+#  Zones        = all  OR  comma-separated AreaTable Zone IDs
+#  Name         = <Display Name> (REQUIRED)
+#  Title        = <Sub-Title>    (optional)
+#  Neutral      = 1 | 0          (optional; 1=Yellow defensive, 0=Red hostile)
+#  Rank         = 0..4           (optional override: 0=Normal, 1=Elite,
+#                                 2=RareElite, 3=Boss Skull, 4=Rare)
+#  EscortRank   = 0..4           (optional override for this bounty's escorts)
+#  HealthMult   = 0.25..10.0     (optional HP multiplier on top of Tier HealthMod)
+#
+#  --- 2. MULTI-BOSS COUNCILS & SHARED HEALTH (2 TO 5 LINKED BOSSES) ---
+#  SharedHealth = 0 | 1          (1 = linked bosses share a single HP % pool
+#                                 and die together; 0 = independent HP, softened
+#                                 per boss via 1/sqrt(N))
+#  PartnerOnly  = 0 | 1          (1 = section only spawns when linked by another
+#                                 boss's Partner key, never alone)
+#  Partner      = <Format A> OR <Format B>  (up to 4 partners = 5 bosses total)
+#      Format A (Section ID reference - full custom spells/yells per partner):
+#        Partner = Twin_Sister_B, Council_Mage_C
+#      Format B (Inline partner - quick twins/councils in one section):
+#        Partner = e34496 0.85 16567 Eydis Darkbane|Dark Twin
+#        (Supports: Model Scale [WeaponMode] [AuraSpellID] Name|Title)
+#
+#  --- 3. APPEARANCE, WEAPONS, AURA & PHASE 50% ---
+#  Model        = e<CreatureEntry> OR <DisplayID>
+#  Scale        = 0.0..10.0      (0 = keep source model default)
+#  WeaponMode   = 0=Keep | 1=Hide | 2=Copy eEntry | 3 <MH> <OH> <Ranged>
+#  CreatureType = 1=Beast, 2=Dragonkin, 3=Demon, 4=Elemental, 5=Giant,
+#                 6=Undead, 7=Humanoid, 9=Mechanical
+#  Aura         = <SpellID>      (46231=Fire, 12544=Frost, 467=Thorns,
+#                                 23511=Charged, 16567=Shadowform, 33902=Toxic)
+#  Weather      = <1=Rain|2=Snow|3=Sandstorm> <0.1..1.0>
+#  CameraShake  = 0..65          |  AggroSound = <SoundEntryID>
+#  Phase50Model = <DisplayID>    (direct DisplayID only, NOT eEntry)
+#  YellSpawn / YellAggro / YellPhase50 / YellDeath / YellFlee
+#
+#  --- 4. CUSTOM COMBAT SPELLS ---
+#  Spells = <SpellID> <IntervalMs> <HealthPct> <TargetType> <EmoteID> <Triggered>, ...
+#    IntervalMs : ms cooldown (0 = cast ONCE when HP <= HealthPct)
+#    TargetType : 0=Tank/Victim, 1=Self, 2=Random alive combat player (40 yd)
+#    EmoteID    : 0=None, 15=Roar, 18=Slash, 37=Whirlwind, 53=CastDir, 54=Omni, 64=Stomp
+#    Tested Safe 3.3.5a Spell IDs:
+#      15496 = Cleave             | 15589 = Whirlwind          | 16727 = War Stomp
+#      23462 = Fire Nova          | 38836 = Magma Blast        | 15532 = Frost Nova
+#      15659 = Chain Lightning    | 20741 = Shadow Bolt Volley | 27577 = Charge
+#      8599  = Enrage (0 35 1 15 1) | 467 = Thorns (0 50 1 54 1)
+#
+#  --- 5. ESCORTS (DOUBLE-RING FORMATION) & EXCLUSIVE PER-GUID LOOT ---
+#  Escorts    = <Count 1-4> <Model> <Scale> <Name|Title>, ...
+#               (Chain multiple packs for 5-10+ mixed guards in 2 neat rings)
+#  DonorLoot  = <DonorEntry> <Chance%> <Rolls>, ...
+#  BonusItems = <ItemID> <Count> <Chance%>, ...
+#
+# ==============================================================================
+#  TEMPLATE: SHARED-HEALTH TWIN BOSSES (Copy into community/my_pack.ini)
+# ==============================================================================
+#
+# [My_Twin_Bosses]
+# Enabled      = 1
+# Tier         = 3
+# Weight       = 100
+# Maps         = all
+# Zones        = all
+# Name         = Fjola Dawnwing
+# Title        = Light Twin
+# Model        = e34497
+# Scale        = 0.85
+# WeaponMode   = 2
+# CreatureType = 6
+# Aura         = 23511
+# SharedHealth = 1
+# Partner      = e34496 0.85 16567 Eydis Darkbane|Dark Twin
+# YellSpawn    = Light and shadow descend upon this battlefield!
+# YellAggro    = Stand together, sister!
+# YellDeath    = Our balance... is broken...
+# Spells       = 15659 12000 100 2 53 1, 20741 15000 80 1 54 1
+# Escorts      = 2 e34496 0.65 Val'kyr Shadowguard|Twin Guard
+# BonusItems   = 49426 3 100
+)GSO_README"
+        }
+    };
+
+    uint32 written = 0;
+    std::error_code ec;
+    std::filesystem::path root(baseDir);
+    std::filesystem::create_directories(root, ec);
+
+    for (auto const& f : files)
+    {
+        std::filesystem::path fullPath = root / f.RelPath;
+        std::filesystem::create_directories(fullPath.parent_path(), ec);
+        if (!forceOverwrite && std::filesystem::exists(fullPath, ec))
+            continue;
+
+        std::ofstream ofs(fullPath, std::ios::out | std::ios::trunc);
+        if (ofs.is_open())
+        {
+            ofs << f.Content;
+            ++written;
+        }
+    }
+    return written;
+}
+
+static void ParsePresetFile(
+    std::filesystem::path const& path,
+    std::vector<ObjConfig::BountyPresetDef>& outPresets,
+    std::unordered_map<std::string, ObjConfig::BountyPresetDef>& outById)
+{
+    std::ifstream ifs(path);
+    if (!ifs.is_open())
+        return;
+
+    bool inSection = false;
+    ObjConfig::BountyPresetDef cur;
+
+    auto commitSection = [&]()
+    {
+        if (inSection && !cur.Name.empty())
+        {
+            if (!cur.Id.empty())
+                outById[ToLowerCopy(cur.Id)] = cur;
+            if (cur.Enabled && !cur.PartnerOnly && cur.Weight > 0)
+                outPresets.push_back(cur);
+        }
+    };
+
+    std::string rawLine;
+    while (std::getline(ifs, rawLine))
+    {
+        std::string line = StripInlineComment(rawLine);
+        if (line.empty())
+            continue;
+
+        if (line.front() == '[' && line.back() == ']' && line.size() > 2)
+        {
+            commitSection();
+            cur = ObjConfig::BountyPresetDef{};
+            cur.Id = TrimCopy(line.substr(1, line.size() - 2));
+            inSection = true;
+            continue;
+        }
+
+        if (!inSection)
+            continue;
+
+        size_t eq = line.find('=');
+        if (eq == std::string::npos)
+            continue;
+
+        std::string key = ToLowerCopy(TrimCopy(line.substr(0, eq)));
+        std::string val = TrimCopy(line.substr(eq + 1));
+        std::string valLow = ToLowerCopy(val);
+
+        try
+        {
+            if (key == "enabled")           cur.Enabled = (valLow == "1" || valLow == "true" || valLow == "yes");
+            else if (key == "tier")         cur.Tier = static_cast<uint8>(std::clamp<uint32>(static_cast<uint32>(std::stoul(val)), 1u, 3u));
+            else if (key == "weight")       cur.Weight = std::min<uint32>(static_cast<uint32>(std::stoul(val)), 10000u);
+            else if (key == "sharedhealth") cur.SharedHealth = (valLow == "1" || valLow == "true" || valLow == "yes");
+            else if (key == "partneronly")  cur.PartnerOnly = (valLow == "1" || valLow == "true" || valLow == "yes");
+            else if (key == "rank")         cur.RankOverride = static_cast<int8>(std::clamp<uint32>(static_cast<uint32>(std::stoul(val)), 0u, 4u));
+            else if (key == "escortrank")   cur.EscortRankOverride = static_cast<int8>(std::clamp<uint32>(static_cast<uint32>(std::stoul(val)), 0u, 4u));
+            else if (key == "healthmult")   cur.HealthMultOverride = std::clamp(std::stof(val), 0.25f, 10.0f);
+            else if (key == "partner" || key == "partners")
+            {
+                std::stringstream ss(val);
+                std::string tok;
+                while (std::getline(ss, tok, ','))
+                {
+                    std::string t = TrimCopy(tok);
+                    if (t.empty())
+                        continue;
+
+                    // Format A (Section ID reference): Partner = Boss_B, Boss_C
+                    if (t.find(' ') == std::string::npos && t.find('\t') == std::string::npos)
+                    {
+                        cur.PartnerIds.push_back(t);
+                        continue;
+                    }
+
+                    // Format B (Inline definition):
+                    //   Partner = e15276 0.85 Name|Title
+                    //   Partner = e15276 0.85 <AuraSpellID> Name|Title
+                    //   Partner = e15276 0.85 <WeaponMode> <AuraSpellID> Name|Title
+                    std::stringstream is(t);
+                    std::string modelTok;
+                    float scaleVal = 0.0f;
+                    if (is >> modelTok >> scaleVal)
+                    {
+                        ObjConfig::BountyEscortDef pd;
+                        pd.Count = 1;
+                        pd.Scale = std::clamp(scaleVal, 0.0f, 10.0f);
+                        if (!modelTok.empty() && (modelTok[0] == 'e' || modelTok[0] == 'E'))
+                        {
+                            pd.IsCreatureEntry = true;
+                            pd.ModelId = static_cast<uint32>(std::stoul(modelTok.substr(1)));
+                        }
+                        else
+                        {
+                            pd.IsCreatureEntry = false;
+                            pd.ModelId = static_cast<uint32>(std::stoul(modelTok));
+                        }
+
+                        std::string rest;
+                        std::getline(is, rest);
+                        rest = TrimCopy(rest);
+
+                        auto isAllDigits = [](std::string const& s) -> bool
+                        {
+                            return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char ch) { return std::isdigit(ch) != 0; });
+                        };
+
+                        auto popLeadingNumber = [&](uint32& outNum) -> bool
+                        {
+                            size_t sp = rest.find_first_of(" \t");
+                            if (sp == std::string::npos)
+                                return false;
+                            std::string firstTok = rest.substr(0, sp);
+                            if (!isAllDigits(firstTok))
+                                return false;
+                            try
+                            {
+                                outNum = static_cast<uint32>(std::stoul(firstTok));
+                                rest = TrimCopy(rest.substr(sp + 1));
+                                return true;
+                            }
+                            catch (...) { return false; }
+                        };
+
+                        uint32 num1 = 0;
+                        if (popLeadingNumber(num1))
+                        {
+                            uint32 num2 = 0;
+                            if (num1 <= 3u && popLeadingNumber(num2))
+                            {
+                                pd.WeaponMode  = static_cast<uint8>(num1);
+                                pd.AuraSpellId = num2;
+                            }
+                            else
+                            {
+                                pd.AuraSpellId = num1;
+                            }
+                        }
+
+                        size_t pipe = rest.find('|');
+                        if (pipe != std::string::npos)
+                        {
+                            pd.Name  = TrimCopy(rest.substr(0, pipe));
+                            pd.Title = TrimCopy(rest.substr(pipe + 1));
+                        }
+                        else
+                        {
+                            pd.Name = rest;
+                        }
+
+                        if (pd.ModelId > 0 && !pd.Name.empty())
+                            cur.InlinePartners.push_back(std::move(pd));
+                    }
+                }
+            }
+            else if (key == "maps")
+            {
+                if (valLow.empty() || valLow == "all") { cur.AllMaps = true; cur.Maps.clear(); }
+                else { cur.AllMaps = false; cur.Maps = ParseUInt32Set(val); }
+            }
+            else if (key == "zones")
+            {
+                if (valLow.empty() || valLow == "all") { cur.AllZones = true; cur.Zones.clear(); }
+                else { cur.AllZones = false; cur.Zones = ParseUInt32Set(val); }
+            }
+            else if (key == "name")         cur.Name = val;
+            else if (key == "title")        cur.Title = val;
+            else if (key == "model")
+            {
+                if (!val.empty() && (val[0] == 'e' || val[0] == 'E'))
+                {
+                    cur.IsCreatureEntry = true;
+                    cur.ModelId = static_cast<uint32>(std::stoul(val.substr(1)));
+                }
+                else
+                {
+                    cur.IsCreatureEntry = false;
+                    cur.ModelId = static_cast<uint32>(std::stoul(val));
+                }
+            }
+            else if (key == "scale")        cur.Scale = std::clamp(std::stof(val), 0.0f, 10.0f);
+            else if (key == "weaponmode")
+            {
+                std::stringstream ss(val);
+                uint32 wm = 0;
+                if (ss >> wm)
+                {
+                    cur.WeaponMode = static_cast<uint8>(std::min<uint32>(wm, 3u));
+                    if (cur.WeaponMode == 3)
+                    {
+                        ss >> cur.CustomWeapons[0];
+                        ss >> cur.CustomWeapons[1];
+                        ss >> cur.CustomWeapons[2];
+                    }
+                }
+            }
+            else if (key == "creaturetype") cur.CreatureType = std::clamp<uint32>(static_cast<uint32>(std::stoul(val)), 1u, 13u);
+            else if (key == "neutral")      cur.NeutralOverride = (valLow == "1" || valLow == "true") ? 1 : 0;
+            else if (key == "aura")         cur.AuraSpellId = static_cast<uint32>(std::stoul(val));
+            else if (key == "weather")
+            {
+                std::stringstream ss(val);
+                ss >> cur.WeatherType >> cur.WeatherGrade;
+            }
+            else if (key == "camerashake")  cur.CameraShake = static_cast<uint32>(std::stoul(val));
+            else if (key == "aggrosound")   cur.AggroSound = static_cast<uint32>(std::stoul(val));
+            else if (key == "phase50model") cur.Phase50Model = static_cast<uint32>(std::stoul(val));
+            else if (key == "yellspawn")    cur.YellSpawn = val;
+            else if (key == "yellaggro")    cur.YellAggro = val;
+            else if (key == "yellphase50")  cur.YellPhase50 = val;
+            else if (key == "yelldeath")    cur.YellDeath = val;
+            else if (key == "yellflee")     cur.YellFlee = val;
+            else if (key == "spells")
+            {
+                std::stringstream ss(val);
+                std::string tok;
+                while (std::getline(ss, tok, ','))
+                {
+                    std::stringstream is(TrimCopy(tok));
+                    ObjConfig::BountySpellDef sd;
+                    uint32 trig = 1;
+                    if (is >> sd.SpellID >> sd.IntervalMs >> sd.HealthPct >> sd.TargetType >> sd.EmoteID >> trig)
+                    {
+                        sd.Triggered = (trig != 0);
+                        if (sd.SpellID > 0)
+                            cur.Spells.push_back(sd);
+                    }
+                }
+            }
+            else if (key == "escorts")
+            {
+                std::stringstream ss(val);
+                std::string tok;
+                while (std::getline(ss, tok, ','))
+                {
+                    std::string t = TrimCopy(tok);
+                    std::stringstream is(t);
+                    ObjConfig::BountyEscortDef ed;
+                    std::string modelTok;
+                    if (is >> ed.Count >> modelTok >> ed.Scale)
+                    {
+                        ed.Count = std::min<uint32>(ed.Count, 4u);
+                        if (!modelTok.empty() && (modelTok[0] == 'e' || modelTok[0] == 'E'))
+                        {
+                            ed.IsCreatureEntry = true;
+                            ed.ModelId = static_cast<uint32>(std::stoul(modelTok.substr(1)));
+                        }
+                        else
+                        {
+                            ed.IsCreatureEntry = false;
+                            ed.ModelId = static_cast<uint32>(std::stoul(modelTok));
+                        }
+
+                        std::string rest;
+                        std::getline(is, rest);
+                        rest = TrimCopy(rest);
+                        size_t pipe = rest.find('|');
+                        if (pipe != std::string::npos)
+                        {
+                            ed.Name  = TrimCopy(rest.substr(0, pipe));
+                            ed.Title = TrimCopy(rest.substr(pipe + 1));
+                        }
+                        else
+                        {
+                            ed.Name = rest;
+                        }
+                        if (ed.Count > 0 && ed.ModelId > 0)
+                            cur.Escorts.push_back(std::move(ed));
+                    }
+                }
+            }
+            else if (key == "donorloot")
+            {
+                std::stringstream ss(val);
+                std::string tok;
+                while (std::getline(ss, tok, ','))
+                {
+                    std::stringstream is(TrimCopy(tok));
+                    ObjConfig::BountyDonorLootDef dl;
+                    if (is >> dl.DonorEntry)
+                    {
+                        is >> dl.ChancePct;
+                        is >> dl.Rolls;
+                        dl.ChancePct = std::clamp<uint32>(dl.ChancePct, 1u, 100u);
+                        dl.Rolls     = std::clamp<uint32>(dl.Rolls, 1u, 5u);
+                        if (dl.DonorEntry > 0)
+                            cur.DonorLoot.push_back(dl);
+                    }
+                }
+            }
+            else if (key == "bonusitems")
+            {
+                std::stringstream ss(val);
+                std::string tok;
+                while (std::getline(ss, tok, ','))
+                {
+                    std::stringstream is(TrimCopy(tok));
+                    ObjConfig::BountyBonusItemDef bi;
+                    if (is >> bi.ItemId)
+                    {
+                        is >> bi.Count;
+                        is >> bi.ChancePct;
+                        bi.Count     = std::clamp<uint32>(bi.Count, 1u, 100u);
+                        bi.ChancePct = std::clamp<uint32>(bi.ChancePct, 1u, 100u);
+                        if (bi.ItemId > 0)
+                            cur.BonusItems.push_back(bi);
+                    }
+                }
+            }
+        }
+        catch (...) {}
+    }
+
+    commitSection();
+}
+
+static size_t LoadAllBountyPresetsFromDisk()
+{
+    std::string dir;
+    {
+        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+        dir = ObjConfig::BountiesDir;
+    }
+
+    std::error_code ec;
+    std::filesystem::path root(dir);
+    if (!std::filesystem::exists(root, ec))
+        ExportDefaultBountyPresets(dir, false);
+
+    std::vector<ObjConfig::BountyPresetDef> loaded;
+    std::unordered_map<std::string, ObjConfig::BountyPresetDef> loadedById;
+    if (std::filesystem::exists(root, ec))
+    {
+        for (auto const& entry : std::filesystem::recursive_directory_iterator(root, ec))
+        {
+            if (entry.is_regular_file(ec) && ToLowerCopy(entry.path().extension().string()) == ".ini")
+                ParsePresetFile(entry.path(), loaded, loadedById);
+        }
+    }
+
+    if (loaded.empty())
+    {
+        ExportDefaultBountyPresets(dir, false);
+        if (std::filesystem::exists(root, ec))
+        {
+            for (auto const& entry : std::filesystem::recursive_directory_iterator(root, ec))
+                if (entry.is_regular_file(ec) && ToLowerCopy(entry.path().extension().string()) == ".ini")
+                    ParsePresetFile(entry.path(), loaded, loadedById);
+        }
+    }
+
+    size_t count = loaded.size();
+    {
+        std::unique_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+        ObjConfig::Presets = std::move(loaded);
+        ObjConfig::PresetsById = std::move(loadedById);
+    }
+
+    LOG_INFO("module", "[GlobalScalingObjectives] Loaded {} bounty presets ({} total sections) from '{}'.",
+        count, ObjConfig::PresetsById.size(), dir);
+    return count;
+}
+
+//==================================================================================================
+// Addon Sync Helpers (Prefix "GSO", Zero Bot Packets)
+//==================================================================================================
 
 static bool IsAddonSubscriber(Player const* player)
 {
@@ -402,7 +2226,7 @@ static void SendAddonConfigSync(Player* player)
         return;
 
     bool isAdmin = player->GetSession() && player->GetSession()->GetSecurity() >= SEC_ADMINISTRATOR;
-    std::ostringstream oss1, oss2;
+    std::ostringstream oss1, oss2, oss3;
 
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
@@ -423,27 +2247,47 @@ static void SendAddonConfigSync(Player* player)
              << ObjConfig::ZoneKillCount << "|"
              << ObjConfig::ZoneEliteCount << "|"
              << ObjConfig::BountyScanRadius << "|"
-             << ObjConfig::BountyDmgPct << "|"
-             << ObjConfig::BountyRedPct << "|"
-             << ObjConfig::DungeonTrashCount << "|"
-             << ObjConfig::DungeonBossCount << "|"
-             << ObjConfig::RaidBossCount << "|"
-             << ObjConfig::DailyCount << "|"
-             << (isAdmin ? 1 : 0);
+             << ObjConfig::BountySpawnMode << "|"
+             << (ObjConfig::BountyNeutralUntilAttacked ? 1 : 0) << "|"
+             << (ObjConfig::BountyEscortsEnable ? 1 : 0) << "|"
+             << (ObjConfig::BountyAllowInInstances ? 1 : 0) << "|"
+             << ObjConfig::BountyAutoSpawnIntervalSec << "|"
+             << ObjConfig::BountyAutoSpawnChancePct << "|"
+             << (isAdmin ? 1 : 0) << "|"
+             << (ObjConfig::BountyAffixesEnable ? 1 : 0) << "|"
+             << ObjConfig::BountyAffixesCount;
 
         oss2 << "CFG2|"
              << ObjConfig::EmblemItemId << "|"
              << ObjConfig::ZoneGold << "|" << ObjConfig::ZoneEmblems << "|"
-             << ObjConfig::BountyGold << "|" << ObjConfig::BountyEmblems << "|"
+             << ObjConfig::TierGold[1] << "|" << ObjConfig::TierEmblems[1] << "|"
+             << ObjConfig::TierGold[2] << "|" << ObjConfig::TierEmblems[2] << "|"
+             << ObjConfig::TierGold[3] << "|" << ObjConfig::TierEmblems[3] << "|"
              << ObjConfig::DungeonGold << "|" << ObjConfig::DungeonEmblems << "|"
              << ObjConfig::RaidGold << "|" << ObjConfig::RaidEmblems << "|"
              << ObjConfig::DailyGold << "|" << ObjConfig::DailyEmblems << "|"
              << ObjConfig::StreakBonusPct << "|" << ObjConfig::StreakMax << "|"
-             << ObjConfig::BountyAuraSpellId;
+             << ObjConfig::BountyAffixRewardBonusPct << "|" << ObjConfig::BountyAffixBonusEmblems;
+
+        uint32 t1Cnt = 0, t2Cnt = 0, t3Cnt = 0;
+        for (auto const& pr : ObjConfig::Presets)
+        {
+            if (pr.Tier == 1) ++t1Cnt;
+            else if (pr.Tier == 2) ++t2Cnt;
+            else if (pr.Tier == 3) ++t3Cnt;
+        }
+
+        oss3 << "CFG3|"
+             << ObjConfig::TierWeight[1] << "|" << ObjConfig::TierWeight[2] << "|" << ObjConfig::TierWeight[3] << "|"
+             << ObjConfig::TierDurationSec[1] << "|" << ObjConfig::TierDurationSec[2] << "|" << ObjConfig::TierDurationSec[3] << "|"
+             << ObjConfig::DungeonTrashCount << "|" << ObjConfig::DungeonBossCount << "|"
+             << ObjConfig::RaidBossCount << "|" << ObjConfig::DailyCount << "|"
+             << t1Cnt << "|" << t2Cnt << "|" << t3Cnt;
     }
 
     SendAddonPacket(player, oss1.str());
     SendAddonPacket(player, oss2.str());
+    SendAddonPacket(player, oss3.str());
 }
 
 static void SendAddonObjectivesSync(Player* player)
@@ -473,10 +2317,34 @@ static void SendAddonObjectivesSync(Player* player)
     }
 
     {
+        std::string allGuids;
+        if (snap.Bounty.Active)
+        {
+            allGuids = FormatGuidHex(snap.Bounty.TargetGuid.GetRawValue());
+            for (ObjectGuid const& pg : snap.Bounty.PartnerGuids)
+            {
+                if (pg && pg != snap.Bounty.TargetGuid)
+                    allGuids += "," + FormatGuidHex(pg.GetRawValue());
+            }
+        }
+
+        std::string councilTag;
+        if (snap.Bounty.Active && snap.Bounty.CouncilTotal > 1)
+        {
+            councilTag = std::to_string(static_cast<uint32>(snap.Bounty.CouncilAlive)) + "/" +
+                         std::to_string(static_cast<uint32>(snap.Bounty.CouncilTotal)) +
+                         (snap.Bounty.CouncilShared ? " Shared" : " Council");
+        }
+
         std::ostringstream oss;
-        oss << "BOUNTY|" << (snap.Bounty.Active ? 1 : 0) << "|" << snap.Bounty.TargetEntry
-            << "|" << snap.Bounty.LastDist << "|" << snap.Bounty.LastDir
-            << "|" << snap.Bounty.LastHpPct << "|" << SanitizePipeText(snap.Bounty.TargetName);
+        oss << "BOUNTY|" << (snap.Bounty.Active ? 1 : 0) << "|" << static_cast<uint32>(snap.Bounty.Tier)
+            << "|" << snap.Bounty.TargetEntry << "|" << snap.Bounty.LastDist << "|" << snap.Bounty.LastDir
+            << "|" << snap.Bounty.LastHpPct << "|" << static_cast<uint32>(snap.Bounty.AffixMask)
+            << "|" << snap.Bounty.LastRemSec << "|" << (snap.Bounty.InCombatGrace ? 1 : 0)
+            << "|" << allGuids
+            << "|" << SanitizePipeText(snap.Bounty.TargetName)
+            << "|" << SanitizePipeText(snap.Bounty.TargetTitle)
+            << "|" << councilTag;
         SendAddonPacket(player, oss.str());
     }
 
@@ -525,56 +2393,146 @@ static void BroadcastAddonConfigToAll()
     }
 
     for (ObjectGuid const& g : subs)
-    {
         if (Player* p = ObjectAccessor::FindPlayer(g))
-        {
             if (p->IsInWorld())
                 SendAddonAllSync(p);
-        }
-    }
 }
 
-static void ReleaseBountyRef(ObjectGuid const& creatureGuid, Map* map)
+//==================================================================================================
+// Bounty Cleanup, Despawn & Carrier Restoration (Zero Leftovers)
+//==================================================================================================
+
+static void ReleaseBountyRef(ObjectGuid const& creatureGuid, Map* map, bool yellFlee)
 {
     if (!creatureGuid)
         return;
 
     uint64 raw = creatureGuid.GetRawValue();
-    bool removedLastRef = false;
+    bool removedLast = false;
+    bool isSummoned = false;
+    std::string fleeText;
+    std::vector<uint32> aurasToRemove;
+    std::vector<ObjectGuid> bossesToDespawn;
+    std::vector<ObjectGuid> escortsToDespawn;
+
     {
         std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
-        auto it = ObjConfig::ActiveBountyRefCount.find(raw);
-        if (it != ObjConfig::ActiveBountyRefCount.end())
+        uint64 councilId = 0;
+        auto itC = ObjConfig::CreatureToCouncilId.find(raw);
+        if (itC != ObjConfig::CreatureToCouncilId.end())
+            councilId = itC->second;
+
+        if (councilId != 0)
         {
-            if (it->second <= 1u)
+            auto itGrp = ObjConfig::CouncilGroups.find(councilId);
+            if (itGrp != ObjConfig::CouncilGroups.end())
             {
-                ObjConfig::ActiveBountyRefCount.erase(it);
-                removedLastRef = true;
+                removedLast = true;
+                isSummoned = true;
+                bossesToDespawn  = std::move(itGrp->second.BossGuids);
+                escortsToDespawn = std::move(itGrp->second.EscortGuids);
+                for (ObjectGuid const& bg : bossesToDespawn)
+                {
+                    uint64 bRaw = bg.GetRawValue();
+                    ObjConfig::CreatureToCouncilId.erase(bRaw);
+                    auto itB = ObjConfig::ActiveBounties.find(bRaw);
+                    if (itB != ObjConfig::ActiveBounties.end())
+                    {
+                        if (fleeText.empty() && !itB->second.YellFlee.empty())
+                            fleeText = itB->second.YellFlee;
+                        ObjConfig::ActiveBounties.erase(itB);
+                    }
+                }
+                for (ObjectGuid const& eg : escortsToDespawn)
+                    ObjConfig::EscortToBossGuid.erase(eg.GetRawValue());
+                ObjConfig::CouncilGroups.erase(itGrp);
+            }
+        }
+        else
+        {
+            auto it = ObjConfig::ActiveBounties.find(raw);
+            if (it != ObjConfig::ActiveBounties.end())
+            {
+                if (it->second.RefCount <= 1u)
+                {
+                    removedLast      = true;
+                    isSummoned       = it->second.IsSummonedCarrier;
+                    fleeText         = it->second.YellFlee;
+                    aurasToRemove    = std::move(it->second.AppliedAuras);
+                    escortsToDespawn = std::move(it->second.EscortGuids);
+                    bossesToDespawn.push_back(creatureGuid);
+                    for (ObjectGuid const& eg : escortsToDespawn)
+                        ObjConfig::EscortToBossGuid.erase(eg.GetRawValue());
+                    ObjConfig::ActiveBounties.erase(it);
+                }
+                else
+                {
+                    --it->second.RefCount;
+                }
+            }
+        }
+    }
+
+    if (!removedLast)
+        return;
+
+    if (map)
+    {
+        for (ObjectGuid const& eg : escortsToDespawn)
+        {
+            if (Creature* esc = map->GetCreature(eg))
+            {
+                if (esc->IsInWorld())
+                    esc->DespawnOrUnsummon();
             }
             else
             {
-                --it->second;
+                ReleaseCarrierByGuid(eg.GetRawValue());
+            }
+        }
+
+        bool yelled = false;
+        for (ObjectGuid const& bg : bossesToDespawn)
+        {
+            if (Creature* c = map->GetCreature(bg))
+            {
+                if (c->IsInWorld())
+                {
+                    if (yellFlee && !yelled && !fleeText.empty() && c->IsAlive())
+                    {
+                        c->Yell(fleeText, LANG_UNIVERSAL);
+                        yelled = true;
+                    }
+
+                    if (isSummoned)
+                    {
+                        if (c->IsAlive())
+                            c->DespawnOrUnsummon();
+                    }
+                    else
+                    {
+                        for (uint32 auraId : aurasToRemove)
+                            if (auraId > 0 && c->HasAura(auraId))
+                                c->RemoveAurasDueToSpell(auraId);
+                    }
+                }
+            }
+            else if (isSummoned)
+            {
+                ReleaseCarrierByGuid(bg.GetRawValue());
             }
         }
     }
-
-    if (removedLastRef && map)
+    else if (isSummoned)
     {
-        uint32 auraId = 0;
-        {
-            std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
-            auraId = ObjConfig::BountyAuraSpellId;
-        }
-        if (auraId > 0)
-        {
-            if (Creature* c = map->GetCreature(creatureGuid))
-                if (c->IsInWorld() && c->HasAura(auraId))
-                    c->RemoveAurasDueToSpell(auraId);
-        }
+        for (ObjectGuid const& eg : escortsToDespawn)
+            ReleaseCarrierByGuid(eg.GetRawValue());
+        for (ObjectGuid const& bg : bossesToDespawn)
+            ReleaseCarrierByGuid(bg.GetRawValue());
     }
 }
 
-static void ClearPlayerBounty(Player* player)
+static void ClearPlayerBounty(Player* player, bool yellFlee = false)
 {
     if (!player)
         return;
@@ -589,7 +2547,207 @@ static void ClearPlayerBounty(Player* player)
     }
 
     if (oldGuid)
-        ReleaseBountyRef(oldGuid, player->FindMap());
+        ReleaseBountyRef(oldGuid, player->FindMap(), yellFlee);
+}
+
+//==================================================================================================
+// Bounty Combat Spell & Phase50 Event (Non-Intrusive Post-Cast Cooldown Cycle)
+//==================================================================================================
+
+struct BountySpellTimer
+{
+    uint32 CooldownMs = 0;
+    bool FiredOnce = false;
+};
+
+class BountyCombatEvent : public BasicEvent
+{
+public:
+    BountyCombatEvent(Creature* creature, uint64 guid, std::vector<BountySpellTimer> timers)
+        : _creature(creature), _guid(guid), _timers(std::move(timers)) { }
+
+    bool Execute(uint64, uint32) override
+    {
+        if (!_creature || !_creature->IsInWorld() || !_creature->IsAlive() || _creature->isDead())
+            return true;
+
+        std::vector<ObjConfig::BountySpellDef> spells;
+        uint32 phase50Model = 0;
+        std::string phase50Yell;
+        bool phase50Done = false;
+        uint32 origDisplay = 0;
+
+        {
+            std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+            auto it = ObjConfig::ActiveBounties.find(_guid);
+            if (it == ObjConfig::ActiveBounties.end())
+                return true;
+            spells       = it->second.Spells;
+            phase50Model = it->second.Phase50Model;
+            phase50Yell  = it->second.YellPhase50;
+            phase50Done  = it->second.Phase50Triggered;
+            origDisplay  = it->second.OriginalDisplayId;
+        }
+
+        if (_timers.size() != spells.size())
+            _timers.assign(spells.size(), BountySpellTimer{});
+
+        if (!_creature->IsInCombat())
+        {
+            for (size_t i = 0; i < spells.size(); ++i)
+            {
+                _timers[i].FiredOnce = false;
+                _timers[i].CooldownMs = (spells[i].IntervalMs > 0) ? (spells[i].IntervalMs / 2) : 0;
+            }
+            if (phase50Done && _creature->GetHealthPct() >= 98.0f)
+            {
+                if (origDisplay > 0 && _creature->GetDisplayId() != origDisplay)
+                    _creature->SetDisplayId(origDisplay);
+                std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                auto it = ObjConfig::ActiveBounties.find(_guid);
+                if (it != ObjConfig::ActiveBounties.end())
+                    it->second.Phase50Triggered = false;
+            }
+            _creature->m_Events.AddEvent(new BountyCombatEvent(_creature, _guid, std::move(_timers)), _creature->m_Events.CalculateTime(1000));
+            return true;
+        }
+
+        // Tick Overworld Champion Affixes directly on the creature every second in combat
+        if (Map* cMap = _creature->FindMap())
+            TickActiveBountyAffixMechanics(_creature, cMap);
+
+        // Phase 50% transition (Morph + Yell + Roar)
+        if (!phase50Done && _creature->GetHealthPct() <= 50.0f && (phase50Model > 0 || !phase50Yell.empty()))
+        {
+            {
+                std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                auto it = ObjConfig::ActiveBounties.find(_guid);
+                if (it != ObjConfig::ActiveBounties.end())
+                    it->second.Phase50Triggered = true;
+            }
+            if (phase50Model > 0)
+            {
+                _creature->SetDisplayId(phase50Model);
+                _creature->CastSpell(_creature, 24085, true);
+            }
+            if (!phase50Yell.empty())
+                _creature->Yell(phase50Yell, LANG_UNIVERSAL);
+            _creature->HandleEmoteCommand(15);
+        }
+
+        for (size_t i = 0; i < spells.size(); ++i)
+        {
+            if (_timers[i].CooldownMs > 1000) _timers[i].CooldownMs -= 1000;
+            else _timers[i].CooldownMs = 0;
+        }
+
+        bool busy = _creature->HasUnitState(UNIT_STATE_CASTING) ||
+                    _creature->IsNonMeleeSpellCast(false) ||
+                    _creature->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING);
+
+        if (!busy)
+        {
+            for (size_t i = 0; i < spells.size(); ++i)
+            {
+                auto const& sp = spells[i];
+                auto& tm = _timers[i];
+                if (tm.CooldownMs > 0 || (sp.IntervalMs == 0 && tm.FiredOnce))
+                    continue;
+                if (_creature->GetHealthPct() > sp.HealthPct)
+                    continue;
+
+                SpellInfo const* sInfo = sSpellMgr->GetSpellInfo(sp.SpellID);
+                if (!sInfo)
+                    continue;
+
+                Unit* tgt = nullptr;
+                if (sp.TargetType == 0)      tgt = _creature->GetVictim();
+                else if (sp.TargetType == 1) tgt = _creature;
+                else if (sp.TargetType == 2) { tgt = SelectRandomAliveCombatPlayer(_creature, 40.0f); if (!tgt) tgt = _creature->GetVictim(); }
+
+                if (tgt == _creature && !sInfo->IsPositive())
+                    tgt = _creature->GetVictim();
+                if (!tgt)
+                    continue;
+
+                if (_creature->CastSpell(tgt, sp.SpellID, sp.Triggered) == SPELL_CAST_OK)
+                {
+                    if (sp.EmoteID > 0)
+                        _creature->HandleEmoteCommand(sp.EmoteID);
+                    if (sp.IntervalMs == 0) tm.FiredOnce = true;
+                    else tm.CooldownMs = sp.IntervalMs;
+                    break;
+                }
+            }
+        }
+
+        _creature->m_Events.AddEvent(new BountyCombatEvent(_creature, _guid, std::move(_timers)), _creature->m_Events.CalculateTime(1000));
+        return true;
+    }
+
+private:
+    Creature* _creature;
+    uint64 _guid;
+    std::vector<BountySpellTimer> _timers;
+};
+
+//==================================================================================================
+// Rewards, Donor Loot & Daily Contracts
+//==================================================================================================
+
+static void GrantBountyDonorAndBonusLoot(Player* player, std::vector<ObjConfig::BountyDonorLootDef> const& donors, std::vector<ObjConfig::BountyBonusItemDef> const& bonusItems)
+{
+    if (!player || !player->IsInWorld() || IsLikelyBotPlayer(player))
+        return;
+
+    for (auto const& dl : donors)
+    {
+        CreatureTemplate const* donorTpl = sObjectMgr->GetCreatureTemplate(dl.DonorEntry);
+        if (!donorTpl || donorTpl->lootid == 0)
+            continue;
+
+        for (uint32 r = 0; r < dl.Rolls; ++r)
+        {
+            if (dl.ChancePct < 100u && urand(1, 100) > dl.ChancePct)
+                continue;
+
+            Loot tempLoot;
+            tempLoot.FillLoot(donorTpl->lootid, LootTemplates_Creature, player, true, true);
+            if (tempLoot.items.empty())
+                continue;
+
+            std::vector<uint32> validItems;
+            for (LootItem const& li : tempLoot.items)
+            {
+                if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(li.itemid))
+                    if (proto->Class != ITEM_CLASS_QUEST && proto->Quality >= ITEM_QUALITY_UNCOMMON)
+                        validItems.push_back(li.itemid);
+            }
+            if (validItems.empty())
+                continue;
+
+            uint32 picked = validItems[urand(0, static_cast<uint32>(validItems.size() - 1))];
+            if (player->AddItem(picked, 1))
+            {
+                if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(picked))
+                    if (player->GetSession())
+                        ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r Bounty Trophy Loot: |cffffd700[{}]|r", proto->Name1);
+            }
+        }
+    }
+
+    for (auto const& bi : bonusItems)
+    {
+        if (bi.ItemId == 0 || bi.Count == 0)
+            continue;
+        if (bi.ChancePct < 100u && urand(1, 100) > bi.ChancePct)
+            continue;
+        if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(bi.ItemId))
+        {
+            if (player->AddItem(bi.ItemId, bi.Count) && player->GetSession())
+                ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r Bounty Bonus Item: |cffffd700[{}] x{}|r", proto->Name1, bi.Count);
+        }
+    }
 }
 
 static std::vector<ObjConfig::DailyContractState> BuildDailyContracts(uint64 daySeed, uint32 nonce, uint32 count)
@@ -678,17 +2836,15 @@ static void EnsureDailyContractsInitialized(Player* player, bool forceReroll)
     auto& st = ObjConfig::PlayerStates[player->GetGUID().GetRawValue()];
     if (forceReroll || st.DailyDaySeed != today || st.Dailies.size() != dailyCount)
     {
-        if (forceReroll)
-            ++st.DailyRerollNonce;
-        else
-            st.DailyRerollNonce = 0;
+        if (forceReroll) ++st.DailyRerollNonce;
+        else st.DailyRerollNonce = 0;
 
         st.DailyDaySeed = today;
         st.Dailies = BuildDailyContracts(today, st.DailyRerollNonce, dailyCount);
     }
 }
 
-static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std::string const& title, uint32 baseGold, uint32 baseEmblems, uint8 statBucket)
+static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std::string const& title, uint32 baseGold, uint32 baseEmblems, uint8 statBucket, float extraRewardMult = 1.0f)
 {
     if (!player || !player->IsInWorld() || IsLikelyBotPlayer(player))
         return;
@@ -722,8 +2878,9 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
     float streakMult = (streakOn && newStreak > 0)
         ? (1.0f + static_cast<float>(newStreak * streakBonusPct) / 100.0f)
         : 1.0f;
+    float totalMult = streakMult * std::max(1.0f, extraRewardMult);
 
-    uint32 finalGold = static_cast<uint32>(std::round(static_cast<float>(baseGold) * streakMult));
+    uint32 finalGold = static_cast<uint32>(std::round(static_cast<float>(baseGold) * totalMult));
     if (finalGold > 0)
         player->ModifyMoney(static_cast<int32>(finalGold * 10000u));
 
@@ -737,7 +2894,7 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
             uint32 baseXp = xpEntry->Exp[diffIdx];
             if (baseXp > 0)
             {
-                awardedXP = static_cast<uint32>(std::round(static_cast<float>(baseXp) * sWorld->getRate(RATE_XP_QUEST) * streakMult));
+                awardedXP = static_cast<uint32>(std::round(static_cast<float>(baseXp) * sWorld->getRate(RATE_XP_QUEST) * totalMult));
                 if (awardedXP > 0)
                     player->GiveXP(awardedXP, nullptr);
             }
@@ -746,10 +2903,8 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
 
     uint32 awardedEmblems = 0;
     if (emblemItemId > 0 && baseEmblems > 0 && sObjectMgr->GetItemTemplate(emblemItemId))
-    {
         if (player->AddItem(emblemItemId, baseEmblems))
             awardedEmblems = baseEmblems;
-    }
 
     {
         std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
@@ -762,14 +2917,10 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
     {
         std::ostringstream msg;
         msg << "|cff33ccff[Objectives]|r " << kindLabel << " Complete: " << title << " -> ";
-        if (finalGold > 0)
-            msg << "+" << finalGold << "g ";
-        if (awardedXP > 0)
-            msg << "+" << awardedXP << " XP ";
-        if (awardedEmblems > 0)
-            msg << "+" << awardedEmblems << " Emblem(s) ";
-        if (streakOn && newStreak > 0)
-            msg << "(Streak x" << newStreak << ")";
+        if (finalGold > 0)      msg << "+" << finalGold << "g ";
+        if (awardedXP > 0)      msg << "+" << awardedXP << " XP ";
+        if (awardedEmblems > 0) msg << "+" << awardedEmblems << " Emblem(s) ";
+        if (streakOn && newStreak > 0) msg << "(Streak x" << newStreak << ")";
         ChatHandler(player->GetSession()).PSendSysMessage("{}", msg.str());
     }
 
@@ -808,12 +2959,9 @@ static void AdvanceDailyContracts(Player* player, uint8 eventKind, uint32 creatu
         auto& st = ObjConfig::PlayerStates[player->GetGUID().GetRawValue()];
         for (auto& d : st.Dailies)
         {
-            if (d.Completed)
-                continue;
+            if (d.Completed) continue;
             bool match = (d.Kind == eventKind) && (eventKind != ObjConfig::DAILY_SLAY_TYPE || d.Param == creatureType);
-            if (!match)
-                continue;
-
+            if (!match) continue;
             ++d.Progress;
             if (d.Progress >= d.Goal)
             {
@@ -827,6 +2975,10 @@ static void AdvanceDailyContracts(Player* player, uint8 eventKind, uint32 creatu
     for (std::string const& t : newlyCompleted)
         AwardObjectiveCompletion(player, "Daily Contract", t, dailyGold, dailyEmb, 4);
 }
+
+//==================================================================================================
+// Zone, Bounty (TempSummon Nemesis + Fallback Promote) & Instance Objective Spawners
+//==================================================================================================
 
 static void TryStartZoneObjectiveForPlayer(Player* player, bool forceNew)
 {
@@ -867,24 +3019,19 @@ static void TryStartZoneObjectiveForPlayer(Player* player, bool forceNew)
             return;
     }
 
-    // Scan nearby hostile creatures so peaceful cities/sanctuaries never spawn empty zone objectives
     std::list<Creature*> nearby;
     Acore::AnyUnitInObjectRangeCheck check(player, 180.0f);
     Acore::CreatureListSearcher<Acore::AnyUnitInObjectRangeCheck> searcher(player, nearby, check);
     Cell::VisitObjects(player, searcher, 180.0f);
 
-    uint32 hostileCount = 0;
-    uint32 eliteCount = 0;
+    uint32 hostileCount = 0, eliteCount = 0;
     for (Creature* c : nearby)
     {
-        if (!c || !c->IsAlive() || c->isDead())
-            continue;
+        if (!c || !c->IsAlive() || c->isDead()) continue;
         CreatureTemplate const* cInfo = c->GetCreatureTemplate();
-        if (!IsEligibleHostileTarget(c, cInfo, player))
-            continue;
+        if (!IsEligibleHostileTarget(c, cInfo, player)) continue;
         ++hostileCount;
-        if (IsEliteOrRareCreature(c, cInfo))
-            ++eliteCount;
+        if (IsEliteOrRareCreature(c, cInfo)) ++eliteCount;
     }
 
     if (hostileCount == 0)
@@ -912,7 +3059,239 @@ static void TryStartZoneObjectiveForPlayer(Player* player, bool forceNew)
     SendAddonObjectivesSync(player);
 }
 
-static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone)
+static bool SelectBountyPreset(uint32 mapId, uint32 zoneId, uint8 requestedTier, std::string const& requestedName, ObjConfig::BountyPresetDef& outPreset)
+{
+    std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+    if (ObjConfig::Presets.empty())
+        return false;
+
+    std::string reqLow = ToLowerCopy(TrimCopy(requestedName));
+    if (!reqLow.empty())
+    {
+        for (auto const& pr : ObjConfig::Presets)
+        {
+            if (ToLowerCopy(pr.Id) == reqLow || ToLowerCopy(pr.Name).find(reqLow) != std::string::npos)
+            {
+                outPreset = pr;
+                return true;
+            }
+        }
+    }
+
+    uint8 targetTier = requestedTier;
+    if (targetTier < 1 || targetTier > 3)
+    {
+        uint32 w1 = ObjConfig::TierWeight[1];
+        uint32 w2 = ObjConfig::TierWeight[2];
+        uint32 w3 = ObjConfig::TierWeight[3];
+        uint32 sum = w1 + w2 + w3;
+        if (sum == 0)
+            targetTier = 1;
+        else
+        {
+            uint32 roll = urand(1, sum);
+            if (roll <= w1) targetTier = 1;
+            else if (roll <= w1 + w2) targetTier = 2;
+            else targetTier = 3;
+        }
+    }
+
+    auto collectCandidates = [&](bool strictMap, bool strictTier) -> std::vector<ObjConfig::BountyPresetDef const*>
+    {
+        std::vector<ObjConfig::BountyPresetDef const*> list;
+        for (auto const& pr : ObjConfig::Presets)
+        {
+            if (!pr.Enabled) continue;
+            if (strictTier && pr.Tier != targetTier) continue;
+            if (strictMap)
+            {
+                if (!pr.AllMaps && pr.Maps.count(mapId) == 0) continue;
+                if (!pr.AllZones && pr.Zones.count(zoneId) == 0) continue;
+            }
+            list.push_back(&pr);
+        }
+        return list;
+    };
+
+    auto pool = collectCandidates(true, true);
+    if (pool.empty()) pool = collectCandidates(true, false);
+    if (pool.empty()) pool = collectCandidates(false, true);
+    if (pool.empty()) pool = collectCandidates(false, false);
+    if (pool.empty()) return false;
+
+    uint32 totalW = 0;
+    for (auto const* pr : pool) totalW += std::max<uint32>(1u, pr->Weight);
+    uint32 pick = urand(1, totalW);
+    uint32 acc = 0;
+    for (auto const* pr : pool)
+    {
+        acc += std::max<uint32>(1u, pr->Weight);
+        if (pick <= acc)
+        {
+            outPreset = *pr;
+            if (requestedTier >= 1 && requestedTier <= 3)
+                outPreset.Tier = requestedTier;
+            return true;
+        }
+    }
+
+    outPreset = *pool.front();
+    return true;
+}
+
+static void ApplyModelAndWeapons(Creature* creature, uint32 modelId, bool isEntry, float scale, uint8 weaponMode, uint32 const customWeapons[3], uint32& outDisplayId)
+{
+    outDisplayId = creature->GetDisplayId();
+    uint32 targetDisplay = 0;
+    float resolvedScale = scale;
+
+    if (modelId > 0)
+    {
+        if (isEntry)
+        {
+            if (CreatureTemplate const* srcTpl = sObjectMgr->GetCreatureTemplate(modelId))
+            {
+                if (CreatureModel const* mod = srcTpl->GetModelByIdx(0))
+                {
+                    targetDisplay = mod->CreatureDisplayID;
+                    if (resolvedScale <= 0.0f && mod->DisplayScale > 0.0f)
+                        resolvedScale = mod->DisplayScale;
+                }
+            }
+        }
+        else
+        {
+            targetDisplay = modelId;
+        }
+    }
+
+    if (targetDisplay > 0)
+    {
+        creature->SetNativeDisplayId(targetDisplay);
+        creature->SetDisplayId(targetDisplay);
+        outDisplayId = targetDisplay;
+    }
+
+    if (resolvedScale > 0.05f)
+        creature->SetObjectScale(resolvedScale);
+
+    if (weaponMode == 1)
+    {
+        for (uint32 i = 0; i < 3; ++i)
+            creature->SetUInt32Value(UNIT_VIRTUAL_ITEM_SLOT_ID + i, 0);
+    }
+    else if (weaponMode == 2 && isEntry && modelId > 0)
+    {
+        int8 eqId = 1;
+        EquipmentInfo const* einfo = sObjectMgr->GetEquipmentInfo(modelId, eqId);
+        if (!einfo) { eqId = -1; einfo = sObjectMgr->GetEquipmentInfo(modelId, eqId); }
+        if (einfo)
+            for (uint32 i = 0; i < 3; ++i)
+                creature->SetUInt32Value(UNIT_VIRTUAL_ITEM_SLOT_ID + i, einfo->ItemEntry[i]);
+    }
+        else if (weaponMode == 3)
+    {
+        for (uint32 i = 0; i < 3; ++i)
+            creature->SetUInt32Value(UNIT_VIRTUAL_ITEM_SLOT_ID + i, customWeapons[i]);
+    }
+}
+
+static Position ComputeSafeGroundSpawnPos(Player* player, Map* map, bool isInstance, uint8 targetTier, uint32 scanRadius)
+{
+    uint32 phase = player->GetPhaseMask();
+    uint32 playerZone = player->GetZoneId();
+    float px = player->GetPositionX();
+    float py = player->GetPositionY();
+    float pz = player->GetPositionZ();
+    float orient = player->GetOrientation();
+
+    auto resolveGroundZ = [&](float x, float y, float refZ) -> float
+    {
+        // Deep downward search (300 yd) so flying mounts always snap cleanly to real ground
+        float z = map->GetHeight(phase, x, y, refZ + 5.0f, true, 300.0f);
+        if (!std::isfinite(z) || z <= -50000.0f)
+            z = map->GetHeight(phase, x, y, 2000.0f, true, 4000.0f);
+        if (!std::isfinite(z) || z <= -50000.0f)
+            z = refZ;
+        return z;
+    };
+
+    if (!isInstance)
+    {
+        float maxSearch = (targetTier == 3)
+            ? std::clamp(static_cast<float>(scanRadius), 110.0f, 160.0f)
+            : 95.0f;
+
+        std::list<Creature*> nearby;
+        Acore::AnyUnitInObjectRangeCheck check(player, maxSearch);
+        Acore::CreatureListSearcher<Acore::AnyUnitInObjectRangeCheck> searcher(player, nearby, check);
+        Cell::VisitObjects(player, searcher, maxSearch);
+
+        std::vector<Creature*> sameZoneLv80Near; // 40..110 yd, same zone, Lv 80+
+        std::vector<Creature*> sameZoneLv80Far;  // 110..160 yd, same zone, Lv 80+
+        std::vector<Creature*> sameZoneAnyNear;  // 35..95 yd, same zone, any hostile
+        std::vector<Creature*> anyHostileNear;   // 35..120 yd, any zone fallback
+
+        for (Creature* c : nearby)
+        {
+            if (!c || !c->IsAlive() || c->isDead())
+                continue;
+            CreatureTemplate const* cInfo = c->GetCreatureTemplate();
+            if (!IsEligibleHostileTarget(c, cInfo, player))
+                continue;
+
+            float d = player->GetExactDist2d(c);
+            if (d < 32.0f)
+                continue;
+
+            bool sameZone = (c->GetZoneId() == playerZone);
+            if (sameZone && c->GetLevel() >= 80)
+            {
+                if (d <= 110.0f) sameZoneLv80Near.push_back(c);
+                else             sameZoneLv80Far.push_back(c);
+            }
+            if (sameZone && d <= 95.0f)
+                sameZoneAnyNear.push_back(c);
+            if (d <= 120.0f)
+                anyHostileNear.push_back(c);
+        }
+
+        std::vector<Creature*> const* pool = nullptr;
+        if (targetTier == 3)
+        {
+            if (!sameZoneLv80Near.empty())     pool = &sameZoneLv80Near;
+            else if (!sameZoneLv80Far.empty()) pool = &sameZoneLv80Far;
+            else if (!sameZoneAnyNear.empty()) pool = &sameZoneAnyNear;
+            else if (!anyHostileNear.empty())  pool = &anyHostileNear;
+        }
+        else
+        {
+            if (!sameZoneAnyNear.empty())      pool = &sameZoneAnyNear;
+            else if (!sameZoneLv80Near.empty()) pool = &sameZoneLv80Near;
+            else if (!anyHostileNear.empty())  pool = &anyHostileNear;
+        }
+
+        if (pool && !pool->empty())
+        {
+            Creature* anchor = (*pool)[urand(0, static_cast<uint32>(pool->size() - 1))];
+            float ang = static_cast<float>(urand(0, 359)) * (3.14159265f / 180.0f);
+            float off = static_cast<float>(urand(6, 12));
+            float tx = anchor->GetPositionX() + off * std::cos(ang);
+            float ty = anchor->GetPositionY() + off * std::sin(ang);
+            float tz = resolveGroundZ(tx, ty, anchor->GetPositionZ());
+            return Position(tx, ty, tz, anchor->GetOrientation());
+        }
+    }
+
+    float dist = isInstance ? 16.0f : ((targetTier == 3) ? static_cast<float>(urand(55, 85)) : static_cast<float>(urand(40, 65)));
+    float angle = orient + (static_cast<float>(urand(0, 60)) - 30.0f) * (3.14159265f / 180.0f);
+    float tx = px + dist * std::cos(angle);
+    float ty = py + dist * std::sin(angle);
+    float tz = resolveGroundZ(tx, ty, pz);
+    return Position(tx, ty, tz, orient + 3.14159265f);
+}
+
+static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 requestedTier, std::string const& requestedPreset)
 {
     if (!player || !player->IsInWorld() || IsLikelyBotPlayer(player))
         return false;
@@ -923,61 +3302,503 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone)
 
     bool isDun = false, isRaid = false, isBG = false;
     GetMapEnv(map, isDun, isRaid, isBG);
-    if (isDun || isRaid || isBG)
-    {
-        if (notifyIfNone && player->GetSession())
-            ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r Bounty Hunts are only available in Overworld zones.");
+    if (isBG)
         return false;
-    }
 
     uint32 mapId = map->GetId();
-    bool modOn = false, bountyOn = false;
-    uint32 scanRadius = 250, auraId = 46231;
+    uint32 zoneId = player->GetZoneId();
+
+    bool modOn = false, bountyOn = false, allowInst = false, afxOn = true, defaultNeutral = true, escortsOn = true, worldAnnT3 = true;
+    uint32 spawnMode = 1, scanRadius = 250, fallbackAuraId = 46231, afxCount = 1;
+    uint8 afxPool = ObjConfig::BAFX_ALL_MASK;
+    uint32 tierDur[4]    = { 0, 480, 600, 900 };
+    uint32 tierRank[4]   = { 0, 1, 2, 3 };
+    uint32 tierEscRnk[4] = { 0, 0, 1, 1 };
+    float  tierHpMod[4]  = { 1.0f, 1.5f, 2.5f, 4.0f };
+    float  tierDmgMod[4] = { 1.0f, 1.15f, 1.35f, 1.65f };
+
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
-        modOn      = ObjConfig::Enable;
-        bountyOn   = ObjConfig::BountyEnable && (ObjConfig::ExcludedMaps.count(mapId) == 0);
-        scanRadius = ObjConfig::BountyScanRadius;
-        auraId     = ObjConfig::BountyAuraSpellId;
+        modOn          = ObjConfig::Enable;
+        bountyOn       = ObjConfig::BountyEnable && (ObjConfig::ExcludedMaps.count(mapId) == 0);
+        allowInst      = ObjConfig::BountyAllowInInstances;
+        spawnMode      = ObjConfig::BountySpawnMode;
+        defaultNeutral = ObjConfig::BountyNeutralUntilAttacked;
+        escortsOn      = ObjConfig::BountyEscortsEnable;
+        worldAnnT3     = ObjConfig::BountyWorldAnnounceT3;
+        scanRadius     = ObjConfig::BountyScanRadius;
+        fallbackAuraId = ObjConfig::BountyAuraSpellId;
+        afxOn          = ObjConfig::BountyAffixesEnable;
+        afxCount       = ObjConfig::BountyAffixesCount;
+        afxPool        = ObjConfig::BountyAffixesPoolMask;
+        for (int i = 1; i <= 3; ++i)
+        {
+            tierDur[i]    = ObjConfig::TierDurationSec[i];
+            tierRank[i]   = ObjConfig::TierRank[i];
+            tierEscRnk[i] = ObjConfig::TierEscortRank[i];
+            tierHpMod[i]  = ObjConfig::TierHealthMod[i];
+            tierDmgMod[i] = ObjConfig::TierDamageMod[i];
+        }
     }
 
     if (!modOn || !bountyOn)
         return false;
 
-    ClearPlayerBounty(player);
+    if ((isDun || isRaid) && !allowInst)
+    {
+        if (notifyIfNone && player->GetSession())
+            ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r Instance Bounties are disabled (enable 'In Dun/Rd' in /gsobj config).");
+        return false;
+    }
+
+    ClearPlayerBounty(player, false);
+
+    // -------------------------------------------------------------------------
+    // MODE 1 (DEFAULT): TempSummon Nemesis Carrier + Multi-Boss Councils (2-5) + Escorts
+    // Strictly NO silent fallback to Mode 0 (reports clear diagnostic error on failure)
+    // -------------------------------------------------------------------------
+    if (spawnMode == 1)
+    {
+        ObjConfig::BountyPresetDef preset;
+        if (!SelectBountyPreset(mapId, zoneId, requestedTier, requestedPreset, preset))
+        {
+            if (notifyIfNone && player->GetSession())
+                ChatHandler(player->GetSession()).PSendSysMessage("|cffff5555[Objectives]|r No matching .ini bounty preset found (run '.gsobj reload' or '.gsobj export').");
+            LOG_ERROR("module", "[GlobalScalingObjectives] TempSummon failed: no matching preset (map={}, zone={}, reqTier={}, reqName='{}').",
+                mapId, zoneId, static_cast<uint32>(requestedTier), requestedPreset);
+            SendAddonObjectivesSync(player);
+            return false;
+        }
+
+        // Resolve optional Council Partners (up to 4 partners = 5 linked bosses max)
+        std::vector<ObjConfig::BountyPresetDef> councilDefs;
+        councilDefs.push_back(preset);
+        {
+            std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+            for (std::string const& pid : preset.PartnerIds)
+            {
+                if (councilDefs.size() >= 5u)
+                    break;
+                auto itP = ObjConfig::PresetsById.find(ToLowerCopy(TrimCopy(pid)));
+                if (itP != ObjConfig::PresetsById.end())
+                    councilDefs.push_back(itP->second);
+            }
+        }
+        for (auto const& ip : preset.InlinePartners)
+        {
+            if (councilDefs.size() >= 5u)
+                break;
+            ObjConfig::BountyPresetDef pDef;
+            pDef.Id              = preset.Id + "_Partner";
+            pDef.Tier            = preset.Tier;
+            pDef.Name            = ip.Name;
+            pDef.Title           = ip.Title;
+            pDef.ModelId         = ip.ModelId;
+            pDef.IsCreatureEntry = ip.IsCreatureEntry;
+            pDef.Scale           = ip.Scale;
+            pDef.WeaponMode      = (ip.WeaponMode > 0) ? ip.WeaponMode : (ip.IsCreatureEntry ? 2 : 0);
+            pDef.CreatureType    = preset.CreatureType;
+            pDef.NeutralOverride = preset.NeutralOverride;
+            pDef.AuraSpellId     = (ip.AuraSpellId > 0) ? ip.AuraSpellId : preset.AuraSpellId;
+            pDef.Spells          = preset.Spells;
+            councilDefs.push_back(std::move(pDef));
+        }
+
+        uint8 targetTier = std::clamp<uint8>(preset.Tier, 1, 3);
+        uint32 totalBosses = static_cast<uint32>(councilDefs.size());
+        bool isCouncil = (totalBosses > 1u);
+        bool sharedHp  = isCouncil && preset.SharedHealth;
+
+        // Multi-boss balancing:
+        // - SharedHealth = 1: +15% per extra partner to offset cleave/multi-DoT scaling
+        // - Independent HP  : softened per boss (1 / sqrt(N)) so 2-5 boss councils stay fair
+        float councilHpMult = 1.0f;
+        if (isCouncil)
+        {
+            councilHpMult = sharedHp
+                ? (1.0f + 0.15f * static_cast<float>(totalBosses - 1u))
+                : (1.0f / std::sqrt(static_cast<float>(totalBosses)));
+        }
+
+        uint8 refLevel = static_cast<uint8>(std::clamp<uint32>(player->GetLevel(), 1u, 80u));
+        Position spawnPos = ComputeSafeGroundSpawnPos(player, map, (isDun || isRaid), targetTier, scanRadius);
+        float tx = spawnPos.GetPositionX();
+        float ty = spawnPos.GetPositionY();
+        float tz = spawnPos.GetPositionZ();
+        uint8 assignedAffixes = (afxOn && afxCount > 0) ? RollBountyAffixes(afxPool, afxCount) : 0u;
+
+        bool useNeutral = (preset.NeutralOverride >= 0) ? (preset.NeutralOverride != 0) : defaultNeutral;
+        if (isDun || isRaid)
+            useNeutral = true;
+
+        uint64 nowMs = GetSteadyNowMs();
+        uint32 durSec = tierDur[targetTier];
+        uint64 expireMs = (durSec > 0) ? (nowMs + static_cast<uint64>(durSec) * 1000ULL) : 0ULL;
+
+        struct SpawnedBossEntry
+        {
+            TempSummon* UnitPtr = nullptr;
+            uint32 CarrierEntry = 0;
+            uint32 OrigDisplay  = 0;
+            std::vector<uint32> Auras;
+            ObjConfig::BountyPresetDef Def;
+        };
+
+        std::vector<SpawnedBossEntry> spawnedBosses;
+        constexpr float TWO_PI = 6.28318530f;
+
+        float councilDmgMult = isCouncil ? std::max(0.60f, 1.0f / std::pow(static_cast<float>(totalBosses), 0.35f)) : 1.0f;
+
+        for (uint32 bIdx = 0; bIdx < totalBosses; ++bIdx)
+        {
+            ObjConfig::BountyPresetDef const& def = councilDefs[bIdx];
+            uint8 bossRank  = (def.RankOverride >= 0) ? static_cast<uint8>(def.RankOverride) : static_cast<uint8>(tierRank[targetTier]);
+            float bossHpMod = std::max(0.5f, tierHpMod[targetTier] * def.HealthMultOverride * councilHpMult);
+            float bossDmgMod = std::max(0.5f, tierDmgMod[targetTier] * councilDmgMult);
+
+            bool bossNeutral = (def.NeutralOverride >= 0) ? (def.NeutralOverride != 0) : useNeutral;
+            if (isDun || isRaid)
+                bossNeutral = true;
+
+            uint32 cEntry = LeaseCarrierEntry(std::min<uint8>(bossRank, 3u));
+            if (cEntry == 0)
+            {
+                if (bIdx == 0)
+                {
+                    if (notifyIfNone && player->GetSession())
+                        ChatHandler(player->GetSession()).PSendSysMessage("|cffff5555[Objectives]|r TempSummon carrier pool exhausted (no unused RAM template available).");
+                    LOG_ERROR("module", "[GlobalScalingObjectives] TempSummon failed: CarrierPool exhausted for T{}.", static_cast<uint32>(targetTier));
+                    SendAddonObjectivesSync(player);
+                    return false;
+                }
+                break;
+            }
+
+            PatchCarrierTemplateInRAM(cEntry, def.Name, def.Title, def.CreatureType, bossRank, refLevel, false, bossNeutral, bossHpMod, bossDmgMod);
+
+            Position bPos = spawnPos;
+            if (isCouncil)
+            {
+                float cRad = (totalBosses == 2u) ? 4.5f : 6.0f;
+                float cAng = spawnPos.GetOrientation() + (TWO_PI / static_cast<float>(totalBosses)) * static_cast<float>(bIdx);
+                float bx = tx + cRad * std::cos(cAng);
+                float by = ty + cRad * std::sin(cAng);
+                float bz = map->GetHeight(player->GetPhaseMask(), bx, by, tz + 8.0f, true, 60.0f);
+                if (!std::isfinite(bz) || bz <= -50000.0f)
+                    bz = tz;
+                bPos = Position(bx, by, bz, spawnPos.GetOrientation());
+            }
+
+            TempSummon* boss = map->SummonCreature(cEntry, bPos, nullptr, 0);
+            if (!boss)
+            {
+                RestoreAndReleaseCarrierEntry(cEntry);
+                if (bIdx == 0)
+                {
+                    if (notifyIfNone && player->GetSession())
+                        ChatHandler(player->GetSession()).PSendSysMessage("|cffff5555[Objectives]|r Failed to summon bounty '{}' (carrier {}).", def.Name, cEntry);
+                    LOG_ERROR("module", "[GlobalScalingObjectives] map->SummonCreature failed for preset '{}' (carrier {}).", def.Id, cEntry);
+                    SendAddonObjectivesSync(player);
+                    return false;
+                }
+                continue;
+            }
+
+            TrackSummonedCarrierGuid(boss->GetGUID().GetRawValue(), cEntry);
+            boss->SetTempSummonType(TEMPSUMMON_MANUAL_DESPAWN);
+            boss->SetHomePosition(bPos);
+            boss->AIM_Initialize(new BountyBlankAI(boss));
+
+            SetUnitFactionSafe(boss, bossNeutral ? 7u : 14u);
+            boss->SetReactState(bossNeutral ? REACT_DEFENSIVE : REACT_AGGRESSIVE);
+            boss->SetUInt32Value(UNIT_FIELD_FLAGS, (boss->GetUInt32Value(UNIT_FIELD_FLAGS) & ~0x02060186u) | 0x00000200u); // UNIT_FLAG_IMMUNE_TO_NPC
+            boss->SetUInt32Value(UNIT_FIELD_FLAGS_2, (boss->GetUInt32Value(UNIT_FIELD_FLAGS_2) & ~(0x00000001u | 0x00000040u)) | 0x00000800u);
+            boss->CombatStop(true);
+            boss->RemoveAllAuras();
+
+            uint32 origDisp = 0;
+            ApplyModelAndWeapons(boss, def.ModelId, def.IsCreatureEntry, def.Scale, def.WeaponMode, def.CustomWeapons, origDisp);
+            boss->SetName(def.Name);
+            BroadcastCarrierQueryToNearby(boss);
+
+            std::vector<uint32> aurasToCast;
+            if (def.AuraSpellId > 0)
+                aurasToCast.push_back(def.AuraSpellId);
+            if (bIdx == 0)
+            {
+                for (uint8 i = 0; i < 6; ++i)
+                {
+                    uint8 bit = static_cast<uint8>(1u << i);
+                    if ((assignedAffixes & bit) != 0)
+                    {
+                        uint32 sp = GetBountyAffixAuraSpell(bit);
+                        if (sp > 0 && std::find(aurasToCast.begin(), aurasToCast.end(), sp) == aurasToCast.end())
+                            aurasToCast.push_back(sp);
+                    }
+                }
+            }
+            if (aurasToCast.empty() && fallbackAuraId > 0)
+                aurasToCast.push_back(fallbackAuraId);
+
+            for (uint32 auraId : aurasToCast)
+                if (auraId > 0 && !boss->HasAura(auraId))
+                    boss->CastSpell(boss, auraId, true);
+
+            spawnedBosses.push_back({ boss, cEntry, origDisp, std::move(aurasToCast), def });
+        }
+
+        TempSummon* leadBoss = spawnedBosses.front().UnitPtr;
+        uint32 leadCarrier = spawnedBosses.front().CarrierEntry;
+        bool spawnedCouncil = (spawnedBosses.size() > 1u);
+        if (!spawnedCouncil)
+            sharedHp = false;
+
+        // Spawn themed Escorts in a clean wide single/double ring formation outside the boss(es)
+        std::vector<ObjectGuid> escortGuids;
+        std::vector<uint32> escortCarriers;
+        if (escortsOn && !preset.Escorts.empty())
+        {
+            uint32 totalEscorts = 0;
+            for (auto const& ed : preset.Escorts)
+                totalEscorts += ed.Count;
+
+            uint32 innerCap = std::min<uint32>(5u, totalEscorts);
+            uint32 outerCount = (totalEscorts > innerCap) ? (totalEscorts - innerCap) : 0u;
+            float innerRadius = (targetTier == 3) ? 9.0f : ((targetTier == 2) ? 7.5f : 6.5f);
+            if (spawnedCouncil)
+                innerRadius += 4.0f;
+            float outerRadius = innerRadius + 5.5f;
+
+            uint32 idxGlobal = 0;
+            for (auto const& ed : preset.Escorts)
+            {
+                uint32 escCarrier = LeaseCarrierEntry(0);
+                if (escCarrier == 0)
+                    continue;
+
+                uint8 escRank = (preset.EscortRankOverride >= 0) ? static_cast<uint8>(preset.EscortRankOverride) : static_cast<uint8>(tierEscRnk[targetTier]);
+                float escHpMod = (escRank >= 3u) ? 2.5f : ((escRank == 2u) ? 1.75f : ((escRank == 1u) ? 1.25f : 1.0f));
+                PatchCarrierTemplateInRAM(escCarrier, ed.Name.empty() ? "Bounty Guard" : ed.Name, ed.Title, preset.CreatureType, escRank, refLevel, true, useNeutral, escHpMod, 1.0f);
+
+                uint32 spawnedForCarrier = 0;
+                for (uint32 k = 0; k < ed.Count; ++k)
+                {
+                    float radius = innerRadius;
+                    float eAng = spawnPos.GetOrientation();
+                    if (idxGlobal < innerCap)
+                    {
+                        float step = TWO_PI / static_cast<float>(std::max<uint32>(1u, innerCap));
+                        eAng += static_cast<float>(idxGlobal) * step + 0.5f;
+                    }
+                    else
+                    {
+                        radius = outerRadius;
+                        uint32 outerIdx = idxGlobal - innerCap;
+                        float step = TWO_PI / static_cast<float>(std::max<uint32>(1u, outerCount));
+                        eAng += (static_cast<float>(outerIdx) + 0.5f) * step + 0.5f;
+                    }
+                    ++idxGlobal;
+
+                    float ex = tx + radius * std::cos(eAng);
+                    float ey = ty + radius * std::sin(eAng);
+                    float ez = map->GetHeight(player->GetPhaseMask(), ex, ey, tz + 8.0f, true, 60.0f);
+                    if (!std::isfinite(ez) || ez <= -50000.0f)
+                        ez = tz;
+
+                    Position escPos(ex, ey, ez, spawnPos.GetOrientation());
+                    if (TempSummon* esc = map->SummonCreature(escCarrier, escPos, nullptr, 0))
+                    {
+                        ++spawnedForCarrier;
+                        TrackSummonedCarrierGuid(esc->GetGUID().GetRawValue(), escCarrier);
+                        esc->SetTempSummonType(TEMPSUMMON_MANUAL_DESPAWN);
+                        esc->SetHomePosition(escPos);
+                        esc->AIM_Initialize(new BountyBlankAI(esc));
+                        SetUnitFactionSafe(esc, useNeutral ? 7u : 14u);
+                        esc->SetReactState(useNeutral ? REACT_DEFENSIVE : REACT_AGGRESSIVE);
+                        esc->SetUInt32Value(UNIT_FIELD_FLAGS, (esc->GetUInt32Value(UNIT_FIELD_FLAGS) & ~0x02060186u) | 0x00000200u); // UNIT_FLAG_IMMUNE_TO_NPC
+                        esc->SetUInt32Value(UNIT_FIELD_FLAGS_2, (esc->GetUInt32Value(UNIT_FIELD_FLAGS_2) & ~(0x00000001u | 0x00000040u)) | 0x00000800u);
+                        esc->CombatStop(true);
+                        esc->RemoveAllAuras();
+                        uint32 zeroW[3] = { 0, 0, 0 };
+                        uint32 dummyDisp = 0;
+                        ApplyModelAndWeapons(esc, ed.ModelId, ed.IsCreatureEntry, ed.Scale, ed.IsCreatureEntry ? 2 : 0, zeroW, dummyDisp);
+                        if (!ed.Name.empty())
+                            esc->SetName(ed.Name);
+                        BroadcastCarrierQueryToNearby(esc);
+                        escortGuids.push_back(esc->GetGUID());
+                    }
+                }
+
+                if (spawnedForCarrier > 0)
+                    escortCarriers.push_back(escCarrier);
+                else
+                    RestoreAndReleaseCarrierEntry(escCarrier);
+            }
+        }
+
+        uint64 councilGroupId = 0;
+        std::vector<ObjectGuid> allBossGuids;
+        allBossGuids.reserve(spawnedBosses.size());
+        for (auto const& sb : spawnedBosses)
+            allBossGuids.push_back(sb.UnitPtr->GetGUID());
+
+        {
+            std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+            if (spawnedCouncil)
+            {
+                councilGroupId = ObjConfig::NextCouncilGroupId++;
+                ObjConfig::CouncilGroupState grp;
+                grp.GroupId      = councilGroupId;
+                grp.SharedHealth = sharedHp;
+                grp.Rewarded     = false;
+                grp.Tier         = targetTier;
+                grp.AffixMask    = assignedAffixes;
+                grp.DisplayName  = preset.Name;
+                grp.BossGuids    = allBossGuids;
+                grp.EscortGuids  = escortGuids;
+                grp.DonorLoot    = preset.DonorLoot;
+                grp.BonusItems   = preset.BonusItems;
+                ObjConfig::CouncilGroups[councilGroupId] = std::move(grp);
+            }
+
+            for (size_t i = 0; i < spawnedBosses.size(); ++i)
+            {
+                auto const& sb = spawnedBosses[i];
+                uint64 bRaw = sb.UnitPtr->GetGUID().GetRawValue();
+
+                ObjConfig::ActiveBountyCreatureData data;
+                data.RefCount             = 1;
+                data.IsSummonedCarrier    = true;
+                data.CarrierEntry         = sb.CarrierEntry;
+                data.Tier                 = targetTier;
+                data.AffixMask            = (i == 0) ? assignedAffixes : 0u;
+                data.ExpireMs             = expireMs;
+                data.OriginalDisplayId    = sb.OrigDisplay;
+                data.PresetId             = sb.Def.Id;
+                data.AggroSound           = sb.Def.AggroSound;
+                data.CameraShake          = sb.Def.CameraShake;
+                data.WeatherType          = sb.Def.WeatherType;
+                data.WeatherGrade         = sb.Def.WeatherGrade;
+                data.Phase50Model         = sb.Def.Phase50Model;
+                data.YellAggro            = sb.Def.YellAggro;
+                data.YellPhase50          = sb.Def.YellPhase50;
+                data.YellDeath            = sb.Def.YellDeath;
+                data.YellFlee             = sb.Def.YellFlee;
+                data.AppliedAuras         = sb.Auras;
+                data.Spells               = sb.Def.Spells;
+                data.DonorLoot            = (i == 0) ? preset.DonorLoot : sb.Def.DonorLoot;
+                data.BonusItems           = (i == 0) ? preset.BonusItems : sb.Def.BonusItems;
+                data.CouncilGroupId       = councilGroupId;
+                data.CouncilSize          = static_cast<uint8>(spawnedBosses.size());
+                data.EscortGuids          = (i == 0) ? escortGuids : std::vector<ObjectGuid>{};
+                data.EscortCarrierEntries = (i == 0) ? escortCarriers : std::vector<uint32>{};
+
+                ObjConfig::ActiveBounties[bRaw] = std::move(data);
+                if (councilGroupId != 0)
+                    ObjConfig::CreatureToCouncilId[bRaw] = councilGroupId;
+            }
+
+            for (ObjectGuid const& eg : escortGuids)
+                ObjConfig::EscortToBossGuid[eg.GetRawValue()] = leadBoss->GetGUID();
+
+            ObjConfig::BountyState b;
+            b.Active            = true;
+            b.IsSummonedCarrier = true;
+            b.Tier              = targetTier;
+            b.MapId             = mapId;
+            b.ZoneId            = zoneId;
+            b.TargetGuid        = leadBoss->GetGUID();
+            b.TargetEntry       = leadCarrier;
+            b.AffixMask         = assignedAffixes;
+            b.PresetId          = preset.Id;
+            b.TargetName        = preset.Name;
+            b.TargetTitle       = preset.Title;
+            b.ExpireMs          = expireMs;
+            b.LastDist          = static_cast<uint32>(player->GetExactDist2d(leadBoss));
+            b.LastDir           = ComputeCompassDir(player->GetPositionX(), player->GetPositionY(), leadBoss->GetPositionX(), leadBoss->GetPositionY());
+            b.LastHpPct         = 100;
+            b.LastRemSec        = durSec;
+            b.CouncilGroupId    = councilGroupId;
+            b.CouncilAlive      = static_cast<uint8>(allBossGuids.size());
+            b.CouncilTotal      = static_cast<uint8>(allBossGuids.size());
+            b.CouncilShared     = sharedHp;
+            b.PartnerGuids      = allBossGuids;
+            ObjConfig::PlayerStates[player->GetGUID().GetRawValue()].Bounty = std::move(b);
+        }
+
+        for (size_t i = 0; i < spawnedBosses.size(); ++i)
+        {
+            auto const& sb = spawnedBosses[i];
+            bool needEvt = !sb.Def.Spells.empty() || sb.Def.Phase50Model > 0 || !sb.Def.YellPhase50.empty() || (i == 0 && assignedAffixes != 0);
+            if (needEvt)
+            {
+                std::vector<BountySpellTimer> initTimers(sb.Def.Spells.size());
+                sb.UnitPtr->m_Events.AddEvent(
+                    new BountyCombatEvent(sb.UnitPtr, sb.UnitPtr->GetGUID().GetRawValue(), std::move(initTimers)),
+                    sb.UnitPtr->m_Events.CalculateTime(1000));
+            }
+        }
+
+        if (!preset.YellSpawn.empty())
+            leadBoss->Yell(preset.YellSpawn, LANG_UNIVERSAL);
+
+        std::string afxStr = FormatBountyAffixNames(assignedAffixes);
+        std::string councilMsg;
+        if (spawnedCouncil)
+        {
+            councilMsg = " (" + std::to_string(spawnedBosses.size()) + " bosses" + (sharedHp ? ", Shared HP" : "") + ")";
+        }
+
+        if (player->GetSession())
+        {
+            ChatHandler(player->GetSession()).PSendSysMessage(
+                "|cff33ccff[Objectives]|r [T{} {} | TempSummon #{}] |cffffaa33{}|r{}{} appeared {} yd {}{}!",
+                static_cast<uint32>(targetTier), GetTierLabel(targetTier), leadCarrier, preset.Name,
+                councilMsg,
+                afxStr.empty() ? "" : (" [" + afxStr + "]"),
+                static_cast<uint32>(player->GetExactDist2d(leadBoss)),
+                ComputeCompassDir(player->GetPositionX(), player->GetPositionY(), leadBoss->GetPositionX(), leadBoss->GetPositionY()),
+                useNeutral ? " (Neutral until attacked)" : "");
+        }
+
+        if (targetTier == 3 && worldAnnT3 && !isDun && !isRaid)
+        {
+            std::string worldMsg = "|cffff6633[World Bounty - Nemesis]|r " + preset.Name + councilMsg +
+                (preset.Title.empty() ? "" : (" <" + preset.Title + ">")) +
+                " has appeared near " + player->GetName() + "!";
+            sWorldSessionMgr->SendServerMessage(SERVER_MSG_STRING, worldMsg);
+        }
+
+        SendAddonObjectivesSync(player);
+        return true;
+    }
+
+    // -------------------------------------------------------------------------
+    // MODE 0 (OR FALLBACK): Promote Existing Hostile Mob (Strict Per-GUID)
+    // -------------------------------------------------------------------------
+    if (isDun || isRaid)
+        return false;
 
     std::list<Creature*> candidates;
     Acore::AnyUnitInObjectRangeCheck check(player, static_cast<float>(scanRadius));
     Acore::CreatureListSearcher<Acore::AnyUnitInObjectRangeCheck> searcher(player, candidates, check);
     Cell::VisitObjects(player, searcher, static_cast<float>(scanRadius));
 
-    std::vector<Creature*> tierRare;
-    std::vector<Creature*> tierElite;
-    std::vector<Creature*> tierNormal;
-
+    std::vector<Creature*> tierRare, tierElite, tierNormal;
     for (Creature* c : candidates)
     {
-        if (!c || !c->IsAlive() || c->isDead())
-            continue;
+        if (!c || !c->IsAlive() || c->isDead()) continue;
         CreatureTemplate const* cInfo = c->GetCreatureTemplate();
-        if (!IsEligibleHostileTarget(c, cInfo, player))
-            continue;
-
-        if (cInfo->rank == 2 || cInfo->rank == 4 || cInfo->rank == 3)
-            tierRare.push_back(c);
-        else if (cInfo->rank == 1)
-            tierElite.push_back(c);
-        else
-            tierNormal.push_back(c);
+        if (!IsEligibleHostileTarget(c, cInfo, player)) continue;
+        if (cInfo->rank == 2 || cInfo->rank == 4 || cInfo->rank == 3) tierRare.push_back(c);
+        else if (cInfo->rank == 1) tierElite.push_back(c);
+        else tierNormal.push_back(c);
     }
 
     Creature* chosen = nullptr;
-    if (!tierRare.empty())
-        chosen = tierRare[urand(0, static_cast<uint32>(tierRare.size() - 1))];
-    else if (!tierElite.empty())
-        chosen = tierElite[urand(0, static_cast<uint32>(tierElite.size() - 1))];
-    else if (!tierNormal.empty())
-        chosen = tierNormal[urand(0, static_cast<uint32>(tierNormal.size() - 1))];
+    if (!tierRare.empty())       chosen = tierRare[urand(0, static_cast<uint32>(tierRare.size() - 1))];
+    else if (!tierElite.empty()) chosen = tierElite[urand(0, static_cast<uint32>(tierElite.size() - 1))];
+    else if (!tierNormal.empty()) chosen = tierNormal[urand(0, static_cast<uint32>(tierNormal.size() - 1))];
 
     if (!chosen)
     {
@@ -987,29 +3808,83 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone)
         return false;
     }
 
+    uint8 targetTier = (requestedTier >= 1 && requestedTier <= 3) ? requestedTier : 1;
+    uint32 durSec = tierDur[targetTier];
+    uint64 expireMs = (durSec > 0) ? (GetSteadyNowMs() + static_cast<uint64>(durSec) * 1000ULL) : 0ULL;
+    uint8 assignedAffixes = (afxOn && afxCount > 0) ? RollBountyAffixes(afxPool, afxCount) : 0u;
+    std::vector<uint32> aurasToCast;
+
+    {
+        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+        auto& activeEntry = ObjConfig::ActiveBounties[chosen->GetGUID().GetRawValue()];
+        if (activeEntry.RefCount == 0)
+        {
+            activeEntry.RefCount = 1;
+            activeEntry.IsSummonedCarrier = false;
+            activeEntry.Tier = targetTier;
+            activeEntry.AffixMask = assignedAffixes;
+            activeEntry.ExpireMs = expireMs;
+            if (assignedAffixes != 0)
+            {
+                for (uint8 i = 0; i < 6; ++i)
+                {
+                    uint8 bit = static_cast<uint8>(1u << i);
+                    if ((assignedAffixes & bit) != 0)
+                    {
+                        uint32 sp = GetBountyAffixAuraSpell(bit);
+                        if (sp > 0) { activeEntry.AppliedAuras.push_back(sp); aurasToCast.push_back(sp); }
+                    }
+                }
+            }
+            else if (fallbackAuraId > 0)
+            {
+                activeEntry.AppliedAuras.push_back(fallbackAuraId);
+                aurasToCast.push_back(fallbackAuraId);
+            }
+        }
+        else
+        {
+            ++activeEntry.RefCount;
+            assignedAffixes = activeEntry.AffixMask;
+        }
+    }
+
+    for (uint32 auraId : aurasToCast)
+        if (auraId > 0 && !chosen->HasAura(auraId))
+            chosen->CastSpell(chosen, auraId, true);
+
+    if (assignedAffixes != 0)
+    {
+        std::vector<BountySpellTimer> emptyTimers;
+        chosen->m_Events.AddEvent(new BountyCombatEvent(chosen, chosen->GetGUID().GetRawValue(), std::move(emptyTimers)), chosen->m_Events.CalculateTime(1000));
+    }
+
     ObjConfig::BountyState b;
     b.Active      = true;
+    b.Tier        = targetTier;
     b.MapId       = mapId;
-    b.ZoneId      = player->GetZoneId();
+    b.ZoneId      = zoneId;
     b.TargetGuid  = chosen->GetGUID();
     b.TargetEntry = chosen->GetEntry();
+    b.AffixMask   = assignedAffixes;
     b.TargetName  = chosen->GetName();
+    b.ExpireMs    = expireMs;
     b.LastDist    = static_cast<uint32>(player->GetExactDist2d(chosen));
     b.LastDir     = ComputeCompassDir(player->GetPositionX(), player->GetPositionY(), chosen->GetPositionX(), chosen->GetPositionY());
     b.LastHpPct   = static_cast<uint32>(chosen->GetHealthPct());
+    b.LastRemSec  = durSec;
 
     {
         std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
         ObjConfig::PlayerStates[player->GetGUID().GetRawValue()].Bounty = b;
-        ++ObjConfig::ActiveBountyRefCount[chosen->GetGUID().GetRawValue()];
     }
 
-    if (auraId > 0 && !chosen->HasAura(auraId))
-        chosen->CastSpell(chosen, auraId, true);
-
     if (player->GetSession())
-        ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r New Wanted Bounty: |cffffaa33{}|r ({} yd {})",
-            b.TargetName, b.LastDist, b.LastDir);
+    {
+        std::string afxStr = FormatBountyAffixNames(assignedAffixes);
+        ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r New Wanted Bounty: |cffffaa33{}|r{} ({} yd {})",
+            b.TargetName, afxStr.empty() ? "" : (" [" + afxStr + "]"), b.LastDist, b.LastDir);
+    }
 
     SendAddonObjectivesSync(player);
     return true;
@@ -1028,7 +3903,6 @@ static void TryStartInstanceObjectiveForPlayer(Player* player)
     GetMapEnv(map, isDun, isRaid, isBG);
 
     uint64 pGuid = player->GetGUID().GetRawValue();
-
     if (!isDun && !isRaid)
     {
         std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
@@ -1064,32 +3938,145 @@ static void TryStartInstanceObjectiveForPlayer(Player* player)
 
         if (instId != 0 && st.CompletedInstanceIds.count(instId) > 0)
         {
-            st.Instance.Active = true;
-            st.Instance.Completed = true;
-            st.Instance.IsRaid = isRaid;
-            st.Instance.MapId = mapId;
-            st.Instance.InstanceId = instId;
-            st.Instance.TrashGoal = trashGoal;
-            st.Instance.TrashProgress = trashGoal;
-            st.Instance.BossGoal = bossGoal;
-            st.Instance.BossProgress = bossGoal;
+            st.Instance = { true, true, isRaid, mapId, instId, trashGoal, trashGoal, bossGoal, bossGoal };
             return;
         }
 
-        ObjConfig::InstanceObjectiveState inst;
-        inst.Active        = true;
-        inst.Completed     = false;
-        inst.IsRaid        = isRaid;
-        inst.MapId         = mapId;
-        inst.InstanceId    = instId;
-        inst.TrashProgress = 0;
-        inst.TrashGoal     = trashGoal;
-        inst.BossProgress  = 0;
-        inst.BossGoal      = bossGoal;
-        st.Instance        = inst;
+        st.Instance = { true, false, isRaid, mapId, instId, 0, trashGoal, 0, bossGoal };
     }
 
     SendAddonObjectivesSync(player);
+}
+
+static void TickActiveBountyAffixMechanics(Creature* target, Map* map)
+{
+    if (!target || !map || !target->IsInWorld() || !target->IsAlive() || target->isDead())
+        return;
+
+    {
+        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+        if (!ObjConfig::Enable || !ObjConfig::BountyEnable || !ObjConfig::BountyAffixesEnable)
+            return;
+    }
+
+    uint64 rawGuid = target->GetGUID().GetRawValue();
+    uint64 nowMs = GetSteadyNowMs();
+    uint8 affixMask = 0;
+    bool shouldPulse = false;
+
+    {
+        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+        auto it = ObjConfig::ActiveBounties.find(rawGuid);
+        if (it == ObjConfig::ActiveBounties.end() || it->second.AffixMask == 0)
+            return;
+
+        if (!target->IsInCombat())
+        {
+            it->second.NextPulseMs = 0;
+            it->second.ShadowShroudUntilMs = 0;
+            return;
+        }
+
+        affixMask = it->second.AffixMask;
+        if (it->second.NextPulseMs == 0)
+        {
+            it->second.NextPulseMs = nowMs + 4000ULL;
+            return;
+        }
+
+        if (nowMs >= it->second.NextPulseMs)
+        {
+            it->second.NextPulseMs = nowMs + 7000ULL;
+            shouldPulse = true;
+            if ((affixMask & ObjConfig::BAFX_SHADOWVEIL) != 0)
+                it->second.ShadowShroudUntilMs = nowMs + 3500ULL;
+        }
+    }
+
+    if (!shouldPulse)
+        return;
+
+    auto collectCombatEnemiesInRange = [&](float radius) -> std::vector<Player*>
+    {
+        std::vector<Player*> out;
+        auto const& players = map->GetPlayers();
+        for (auto itr = players.begin(); itr != players.end(); ++itr)
+        {
+            Player* p = itr->GetSource();
+            if (p && IsActiveCombatEnemy(target, p) && target->IsWithinDistInMap(p, radius))
+                out.push_back(p);
+        }
+        return out;
+    };
+
+    if ((affixMask & ObjConfig::BAFX_FLAMEBOUND) != 0)
+    {
+        auto victims = collectCombatEnemiesInRange(15.0f);
+        if (!victims.empty())
+        {
+            target->HandleEmoteCommand(54);
+            target->CastSpell(target, 24085, true);
+            for (Player* p : victims)
+            {
+                p->CastSpell(p, 24085, true);
+                Unit::DealDamage(target, p, std::max<uint32>(1u, static_cast<uint32>(p->GetMaxHealth() * 0.06)), nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_FIRE, nullptr, false);
+            }
+        }
+    }
+
+    if ((affixMask & ObjConfig::BAFX_FROSTBORN) != 0)
+    {
+        auto victims = collectCombatEnemiesInRange(15.0f);
+        if (!victims.empty())
+        {
+            target->HandleEmoteCommand(54);
+            target->CastSpell(target, 24085, true);
+            for (Player* p : victims)
+                Unit::DealDamage(target, p, std::max<uint32>(1u, static_cast<uint32>(p->GetMaxHealth() * 0.05)), nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_FROST, nullptr, false);
+        }
+    }
+
+    if ((affixMask & ObjConfig::BAFX_STORMCALLER) != 0)
+    {
+        auto victims = collectCombatEnemiesInRange(35.0f);
+        if (!victims.empty())
+        {
+            target->HandleEmoteCommand(53);
+            size_t hits = std::min<size_t>(3u, victims.size());
+            for (size_t i = 0; i < hits; ++i)
+            {
+                size_t pick = urand(static_cast<uint32>(i), static_cast<uint32>(victims.size() - 1));
+                std::swap(victims[i], victims[pick]);
+                Player* p = victims[i];
+                p->CastSpell(p, 24085, true);
+                Unit::DealDamage(target, p, std::max<uint32>(1u, static_cast<uint32>(p->GetMaxHealth() * 0.06)), nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NATURE, nullptr, false);
+            }
+        }
+    }
+
+    if ((affixMask & ObjConfig::BAFX_SHADOWVEIL) != 0)
+    {
+        target->CastSpell(target, 24085, true);
+        if (Unit* victim = target->GetVictim())
+        {
+            if (victim->IsAlive() && target->IsWithinDistInMap(victim, 30.0f))
+            {
+                target->HandleEmoteCommand(54);
+                Unit::DealDamage(target, victim, std::max<uint32>(1u, static_cast<uint32>(victim->GetMaxHealth() * 0.05)), nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_SHADOW, nullptr, false);
+            }
+        }
+    }
+
+    if ((affixMask & ObjConfig::BAFX_VENOMOUS) != 0)
+    {
+        auto victims = collectCombatEnemiesInRange(15.0f);
+        if (!victims.empty())
+        {
+            target->HandleEmoteCommand(54);
+            for (Player* p : victims)
+                Unit::DealDamage(target, p, std::max<uint32>(1u, static_cast<uint32>(p->GetMaxHealth() * 0.04)), nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NATURE, nullptr, false);
+        }
+    }
 }
 
 static void SchedulePlayerRadarLoop(Player* player)
@@ -1103,15 +4090,24 @@ static void SchedulePlayerRadarLoop(Player* player)
             if (!player || !player->IsInWorld())
                 return;
 
+            uint64 pGuid = player->GetGUID().GetRawValue();
+            uint64 nowMs = GetSteadyNowMs();
+
             ObjectGuid bGuid;
             uint32 bMapId = 0;
+            uint64 expireMs = 0;
             bool bActive = false;
+            uint64 nextAutoMs = 0;
+            std::vector<ObjectGuid> partnerGuids;
             {
                 std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
-                auto const& b = ObjConfig::PlayerStates[player->GetGUID().GetRawValue()].Bounty;
-                bActive = b.Active;
-                bGuid   = b.TargetGuid;
-                bMapId  = b.MapId;
+                auto const& st = ObjConfig::PlayerStates[pGuid];
+                bActive      = st.Bounty.Active;
+                bGuid        = st.Bounty.TargetGuid;
+                bMapId       = st.Bounty.MapId;
+                expireMs     = st.Bounty.ExpireMs;
+                nextAutoMs   = st.NextAutoSpawnMs;
+                partnerGuids = st.Bounty.PartnerGuids;
             }
 
             if (bActive && bGuid)
@@ -1119,36 +4115,124 @@ static void SchedulePlayerRadarLoop(Player* player)
                 Map* map = player->FindMap();
                 if (!map || map->GetId() != bMapId)
                 {
-                    ClearPlayerBounty(player);
+                    ClearPlayerBounty(player, false);
                     SendAddonObjectivesSync(player);
                 }
                 else
                 {
                     Creature* target = map->GetCreature(bGuid);
-                    if (!target || !target->IsInWorld() || !target->IsAlive() || target->isDead())
+                    bool targetAlive = target && target->IsInWorld() && target->IsAlive() && !target->isDead();
+                    bool anyInCombat = targetAlive && target->IsInCombat();
+                    uint8 aliveCouncilCount = 0;
+
+                    for (ObjectGuid const& pg : partnerGuids)
                     {
-                        ClearPlayerBounty(player);
+                        if (Creature* pc = map->GetCreature(pg))
+                        {
+                            if (pc->IsInWorld() && pc->IsAlive() && !pc->isDead())
+                            {
+                                ++aliveCouncilCount;
+                                if (pc->IsInCombat())
+                                    anyInCombat = true;
+                                if (!targetAlive)
+                                {
+                                    target = pc;
+                                    targetAlive = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if (!targetAlive)
+                    {
+                        ClearPlayerBounty(player, false);
                         SendAddonObjectivesSync(player);
                     }
                     else
                     {
-                        uint32 dist = static_cast<uint32>(player->GetExactDist2d(target));
-                        char const* dir = ComputeCompassDir(player->GetPositionX(), player->GetPositionY(), target->GetPositionX(), target->GetPositionY());
-                        uint32 hpPct = static_cast<uint32>(target->GetHealthPct());
+                        bool expired = (expireMs > 0 && nowMs >= expireMs);
+                        bool inCombatGrace = expired && anyInCombat;
 
+                        if (expired && !inCombatGrace)
+                        {
+                            if (player->GetSession())
+                                ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r Your Wanted Bounty timed out and escaped.");
+                            ClearPlayerBounty(player, true);
+                            SendAddonObjectivesSync(player);
+                        }
+                        else
+                        {
+                            uint32 dist = static_cast<uint32>(player->GetExactDist2d(target));
+                            char const* dir = ComputeCompassDir(player->GetPositionX(), player->GetPositionY(), target->GetPositionX(), target->GetPositionY());
+                            uint32 hpPct = static_cast<uint32>(target->GetHealthPct());
+                            uint32 remSec = (expireMs > nowMs) ? static_cast<uint32>((expireMs - nowMs) / 1000ULL) : 0u;
+
+                            {
+                                std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                                auto& b = ObjConfig::PlayerStates[pGuid].Bounty;
+                                b.TargetGuid    = target->GetGUID();
+                                b.TargetName    = target->GetName();
+                                b.LastDist      = dist;
+                                b.LastDir       = dir;
+                                b.LastHpPct     = hpPct;
+                                b.LastRemSec    = remSec;
+                                b.InCombatGrace = inCombatGrace;
+                                if (aliveCouncilCount > 0)
+                                    b.CouncilAlive = aliveCouncilCount;
+                            }
+
+                            if (IsAddonSubscriber(player))
+                            {
+                                std::ostringstream oss;
+                                oss << "RADAR|" << dist << "|" << dir << "|" << hpPct << "|" << remSec << "|" << (inCombatGrace ? 1 : 0);
+                                SendAddonPacket(player, oss.str());
+                            }
+                        }
+                    }
+                }
+            }
+            else if (player->IsAlive() && !player->IsInCombat())
+            {
+                // Optional Periodic World Event Auto-Spawn
+                uint32 autoInt = 0, autoChance = 35;
+                bool exclZone = false;
+                {
+                    std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+                    if (ObjConfig::Enable && ObjConfig::BountyEnable)
+                    {
+                        autoInt    = ObjConfig::BountyAutoSpawnIntervalSec;
+                        autoChance = ObjConfig::BountyAutoSpawnChancePct;
+                        exclZone   = (ObjConfig::ExcludedZones.count(player->GetZoneId()) > 0);
+                    }
+                }
+
+                if (autoInt > 0 && !exclZone)
+                {
+                    if (nextAutoMs == 0)
+                    {
+                        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                        ObjConfig::PlayerStates[pGuid].NextAutoSpawnMs = nowMs + static_cast<uint64>(autoInt) * 1000ULL;
+                    }
+                    else if (nowMs >= nextAutoMs)
+                    {
                         {
                             std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
-                            auto& b = ObjConfig::PlayerStates[player->GetGUID().GetRawValue()].Bounty;
-                            b.LastDist  = dist;
-                            b.LastDir   = dir;
-                            b.LastHpPct = hpPct;
+                            ObjConfig::PlayerStates[pGuid].NextAutoSpawnMs = nowMs + static_cast<uint64>(autoInt) * 1000ULL;
                         }
-
-                        if (IsAddonSubscriber(player))
+                        if (urand(1, 100) <= autoChance)
                         {
-                            std::ostringstream oss;
-                            oss << "RADAR|" << dist << "|" << dir << "|" << hpPct;
-                            SendAddonPacket(player, oss.str());
+                            // Only auto-spawn in hostile areas (never inside peaceful capital cities)
+                            std::list<Creature*> nearHostiles;
+                            Acore::AnyUnitInObjectRangeCheck chk(player, 160.0f);
+                            Acore::CreatureListSearcher<Acore::AnyUnitInObjectRangeCheck> srch(player, nearHostiles, chk);
+                            Cell::VisitObjects(player, srch, 160.0f);
+                            bool hasHostiles = false;
+                            for (Creature* c : nearHostiles)
+                                if (c && c->IsAlive() && IsEligibleHostileTarget(c, c->GetCreatureTemplate(), player))
+                                    { hasHostiles = true; break; }
+
+                            if (hasHostiles)
+                                TryStartBountyForPlayer(player, false, 0, "");
                         }
                     }
                 }
@@ -1159,81 +4243,386 @@ static void SchedulePlayerRadarLoop(Player* player)
     ), player->m_Events.CalculateTime(2000));
 }
 
-//--------------------------------------------------------------------------------------------------
-// WorldScript: Configuration Loader
-//--------------------------------------------------------------------------------------------------
+//==================================================================================================
+// WorldScript: Configuration Loader & Startup
+//==================================================================================================
+
 void Global_Scaling_Objectives_WorldScript::OnAfterConfigLoad(bool reload)
 {
     {
         std::unique_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
 
-        ObjConfig::Enable              = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Enable", true);
-        ObjConfig::AddonSync           = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.AddonSync", true);
-        ObjConfig::AnnounceChat        = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.AnnounceChat", true);
-        ObjConfig::AutoGenerateOnEnter = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.AutoGenerateOnEnter", true);
+        ObjConfig::Enable                     = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Enable", true);
+        ObjConfig::AddonSync                  = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.AddonSync", true);
+        ObjConfig::AnnounceChat               = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.AnnounceChat", true);
+        ObjConfig::AutoGenerateOnEnter        = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.AutoGenerateOnEnter", true);
+        ObjConfig::BountiesDir                = sConfigMgr->GetOption<std::string>("GlobalScalingObjectives.BountiesDir", "configs/modules/objectives/bounties");
 
-        ObjConfig::ZoneEnable          = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Zone.Enable", true);
-        ObjConfig::ZoneKillCount       = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Zone.KillCount", 12u), 1u, 100u);
-        ObjConfig::ZoneEliteCount      = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Zone.EliteCount", 4u), 1u, 50u);
-        ObjConfig::ZoneEliteChancePct  = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Zone.EliteChancePct", 25u), 0u, 100u);
+        ObjConfig::ZoneEnable                 = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Zone.Enable", true);
+        ObjConfig::ZoneKillCount              = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Zone.KillCount", 12u), 1u, 100u);
+        ObjConfig::ZoneEliteCount             = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Zone.EliteCount", 4u), 1u, 50u);
+        ObjConfig::ZoneEliteChancePct         = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Zone.EliteChancePct", 25u), 0u, 100u);
 
-        ObjConfig::BountyEnable        = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.Enable", true);
-        ObjConfig::BountyScanRadius    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.ScanRadius", 250u), 50u, 500u);
-        ObjConfig::BountyDmgPct        = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.DmgPct", 15u), 0u, 200u);
-        ObjConfig::BountyRedPct        = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.RedPct", 15u), 0u, 80u);
-        ObjConfig::BountyAuraSpellId   = sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.AuraSpellId", 46231u);
+        ObjConfig::BountyEnable               = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.Enable", true);
+        ObjConfig::BountySpawnMode            = std::min<uint32>(1u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.SpawnMode", 1u));
+        ObjConfig::BountyNeutralUntilAttacked = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.NeutralUntilAttacked", true);
+        ObjConfig::BountyEscortsEnable        = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.Escorts.Enable", true);
+        ObjConfig::BountyAllowInInstances     = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.AllowInInstances", false);
+        ObjConfig::BountyWorldAnnounceT3      = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.Tier3.WorldAnnounce", true);
+        ObjConfig::BountyScanRadius           = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.ScanRadius", 250u), 50u, 500u);
+        ObjConfig::BountyAuraSpellId          = sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.AuraSpellId", 46231u);
+        ObjConfig::BountyMaxHitPctHP          = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.MaxHitPctHP", 35u), 0u, 100u);
+        ObjConfig::BountyAutoSpawnIntervalSec = std::min<uint32>(86400u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.AutoSpawn.IntervalSec", 0u));
+        ObjConfig::BountyAutoSpawnChancePct   = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.AutoSpawn.ChancePct", 35u), 1u, 100u);
 
-        ObjConfig::DungeonEnable       = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Dungeon.Enable", true);
-        ObjConfig::DungeonTrashCount   = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Dungeon.TrashCount", 20u), 0u, 150u);
-        ObjConfig::DungeonBossCount    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Dungeon.BossCount", 2u), 1u, 20u);
+        ObjConfig::TierWeight[1]              = std::min<uint32>(1000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier1.Weight", 55u));
+        ObjConfig::TierWeight[2]              = std::min<uint32>(1000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier2.Weight", 30u));
+        ObjConfig::TierWeight[3]              = std::min<uint32>(1000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier3.Weight", 15u));
 
-        ObjConfig::RaidEnable          = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Raid.Enable", true);
-        ObjConfig::RaidBossCount       = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Raid.BossCount", 3u), 1u, 20u);
+        ObjConfig::TierDurationSec[1]         = std::min<uint32>(7200u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier1.DurationSec", 480u));
+        ObjConfig::TierDurationSec[2]         = std::min<uint32>(7200u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier2.DurationSec", 600u));
+        ObjConfig::TierDurationSec[3]         = std::min<uint32>(7200u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier3.DurationSec", 900u));
 
-        ObjConfig::DailyEnable         = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Daily.Enable", true);
-        ObjConfig::DailyCount          = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Daily.Count", 3u), 1u, 3u);
+        ObjConfig::TierDmgPct[1]              = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier1.DmgPct", 10u), 0u, 200u);
+        ObjConfig::TierRedPct[1]              = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier1.RedPct", 15u), 0u, 80u);
+        ObjConfig::TierDmgPct[2]              = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier2.DmgPct", 20u), 0u, 200u);
+        ObjConfig::TierRedPct[2]              = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier2.RedPct", 30u), 0u, 80u);
+        ObjConfig::TierDmgPct[3]              = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier3.DmgPct", 35u), 0u, 200u);
+        ObjConfig::TierRedPct[3]              = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier3.RedPct", 45u), 0u, 80u);
 
-        ObjConfig::EmblemItemId        = sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.EmblemItemId", 49426u);
-        ObjConfig::RewardXPEnable      = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Rewards.XP.Enable", true);
-        ObjConfig::ZoneGold            = std::min<uint32>(10000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Zone.Gold", 25u));
-        ObjConfig::ZoneEmblems         = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Zone.Emblems", 1u));
-        ObjConfig::BountyGold          = std::min<uint32>(10000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Bounty.Gold", 40u));
-        ObjConfig::BountyEmblems       = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Bounty.Emblems", 2u));
-        ObjConfig::DungeonGold         = std::min<uint32>(10000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Dungeon.Gold", 60u));
-        ObjConfig::DungeonEmblems      = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Dungeon.Emblems", 3u));
-        ObjConfig::RaidGold            = std::min<uint32>(10000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Raid.Gold", 120u));
-        ObjConfig::RaidEmblems         = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Raid.Emblems", 5u));
-        ObjConfig::DailyGold           = std::min<uint32>(10000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Daily.Gold", 50u));
-        ObjConfig::DailyEmblems        = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Daily.Emblems", 2u));
+        ObjConfig::TierRank[1]                = std::min<uint32>(4u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier1.Rank", 1u));
+        ObjConfig::TierRank[2]                = std::min<uint32>(4u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier2.Rank", 2u));
+        ObjConfig::TierRank[3]                = std::min<uint32>(4u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier3.Rank", 3u));
+        ObjConfig::TierEscortRank[1]          = std::min<uint32>(4u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier1.EscortRank", 0u));
+        ObjConfig::TierEscortRank[2]          = std::min<uint32>(4u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier2.EscortRank", 1u));
+        ObjConfig::TierEscortRank[3]          = std::min<uint32>(4u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier3.EscortRank", 1u));
+        ObjConfig::TierHealthMod[1]           = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Tier1.HealthMod", 1.5f), 0.5f, 50.0f);
+        ObjConfig::TierHealthMod[2]           = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Tier2.HealthMod", 2.5f), 0.5f, 50.0f);
+        ObjConfig::TierHealthMod[3]           = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Tier3.HealthMod", 4.0f), 0.5f, 50.0f);
+        ObjConfig::TierDamageMod[1]           = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Tier1.DamageMod", 1.15f), 0.25f, 10.0f);
+        ObjConfig::TierDamageMod[2]           = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Tier2.DamageMod", 1.35f), 0.25f, 10.0f);
+        ObjConfig::TierDamageMod[3]           = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Tier3.DamageMod", 1.65f), 0.25f, 10.0f);
 
-        ObjConfig::StreakEnable        = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Streak.Enable", true);
-        ObjConfig::StreakBonusPct      = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Streak.BonusPct", 10u), 0u, 100u);
-        ObjConfig::StreakMax           = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Streak.Max", 5u), 1u, 20u);
+        ObjConfig::TierGold[1]                = std::min<uint32>(10000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Bounty.Tier1.Gold", 35u));
+        ObjConfig::TierEmblems[1]             = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Bounty.Tier1.Emblems", 1u));
+        ObjConfig::TierGold[2]                = std::min<uint32>(10000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Bounty.Tier2.Gold", 65u));
+        ObjConfig::TierEmblems[2]             = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Bounty.Tier2.Emblems", 3u));
+        ObjConfig::TierGold[3]                = std::min<uint32>(10000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Bounty.Tier3.Gold", 120u));
+        ObjConfig::TierEmblems[3]             = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Bounty.Tier3.Emblems", 5u));
 
-        ObjConfig::ExcludedMaps        = ParseUInt32Set(sConfigMgr->GetOption<std::string>("GlobalScalingObjectives.ExcludedMaps", ""));
+        ObjConfig::BountyAffixesEnable        = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.Affixes.Enable", true);
+        ObjConfig::BountyAffixesCount         = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Count", 1u), 0u, 2u);
+        ObjConfig::BountyAffixesPoolMask      = ParseBountyAffixPool(sConfigMgr->GetOption<std::string>("GlobalScalingObjectives.Bounty.Affixes.Pool", "all"));
+        ObjConfig::BountyAffixRewardBonusPct  = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.RewardBonusPct", 25u), 0u, 200u);
+        ObjConfig::BountyAffixBonusEmblems    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.BonusEmblems", 1u), 0u, 20u);
+
+        ObjConfig::DungeonEnable              = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Dungeon.Enable", true);
+        ObjConfig::DungeonTrashCount          = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Dungeon.TrashCount", 20u), 0u, 150u);
+        ObjConfig::DungeonBossCount           = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Dungeon.BossCount", 2u), 1u, 20u);
+        ObjConfig::RaidEnable                 = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Raid.Enable", true);
+        ObjConfig::RaidBossCount              = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Raid.BossCount", 3u), 1u, 20u);
+        ObjConfig::DailyEnable                = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Daily.Enable", true);
+        ObjConfig::DailyCount                 = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Daily.Count", 3u), 1u, 3u);
+
+        ObjConfig::EmblemItemId               = sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.EmblemItemId", 49426u);
+        ObjConfig::RewardXPEnable             = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Rewards.XP.Enable", true);
+        ObjConfig::ZoneGold                   = std::min<uint32>(10000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Zone.Gold", 25u));
+        ObjConfig::ZoneEmblems                = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Zone.Emblems", 1u));
+        ObjConfig::DungeonGold                = std::min<uint32>(10000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Dungeon.Gold", 60u));
+        ObjConfig::DungeonEmblems             = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Dungeon.Emblems", 3u));
+        ObjConfig::RaidGold                   = std::min<uint32>(10000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Raid.Gold", 120u));
+        ObjConfig::RaidEmblems                = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Raid.Emblems", 5u));
+        ObjConfig::DailyGold                  = std::min<uint32>(10000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Daily.Gold", 50u));
+        ObjConfig::DailyEmblems               = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Daily.Emblems", 2u));
+
+        ObjConfig::StreakEnable               = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Streak.Enable", true);
+        ObjConfig::StreakBonusPct             = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Streak.BonusPct", 10u), 0u, 100u);
+        ObjConfig::StreakMax                  = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Streak.Max", 5u), 1u, 20u);
+
+        ObjConfig::ExcludedMaps               = ParseUInt32Set(sConfigMgr->GetOption<std::string>("GlobalScalingObjectives.ExcludedMaps", ""));
+        ObjConfig::ExcludedZones              = ParseUInt32Set(sConfigMgr->GetOption<std::string>("GlobalScalingObjectives.ExcludedZones", "12,14,1,85,141,215,3430,3524,1519,1537,1637,1638,1657,1497,3703,4395"));
     }
 
     if (reload)
+    {
+        LoadAllBountyPresetsFromDisk();
         BroadcastAddonConfigToAll();
+    }
 
     LOG_INFO("module", "[GlobalScalingObjectives] Config loaded (reload={}).", reload);
 }
 
-//--------------------------------------------------------------------------------------------------
-// CreatureScript: Despawn cleanup
-//--------------------------------------------------------------------------------------------------
+void Global_Scaling_Objectives_WorldScript::OnStartup()
+{
+    ObjConfig::WorldStarted.store(true, std::memory_order_release);
+    BuildCarrierPoolsInRAM();
+    LoadAllBountyPresetsFromDisk();
+}
+
+//==================================================================================================
+// CreatureScript & UnitScript
+//==================================================================================================
+
+namespace
+{
+    thread_local bool s_syncingSharedHp = false;
+
+    struct SharedHpRecursionGuard
+    {
+        explicit SharedHpRecursionGuard(bool& flag) : _flag(flag) { _flag = true; }
+        ~SharedHpRecursionGuard() { _flag = false; }
+        bool& _flag;
+    };
+}
+
 void Global_Scaling_Objectives_CreatureScript::OnCreatureRemoveWorld(Creature* creature)
 {
     if (!creature)
         return;
 
-    std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
-    ObjConfig::ActiveBountyRefCount.erase(creature->GetGUID().GetRawValue());
+    uint64 raw = creature->GetGUID().GetRawValue();
+    {
+        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+        ObjConfig::EscortToBossGuid.erase(raw);
+
+        auto itC = ObjConfig::CreatureToCouncilId.find(raw);
+        if (itC != ObjConfig::CreatureToCouncilId.end())
+        {
+            uint64 cId = itC->second;
+            ObjConfig::CreatureToCouncilId.erase(itC);
+            auto itGrp = ObjConfig::CouncilGroups.find(cId);
+            if (itGrp != ObjConfig::CouncilGroups.end())
+            {
+                auto& vec = itGrp->second.BossGuids;
+                vec.erase(std::remove(vec.begin(), vec.end(), creature->GetGUID()), vec.end());
+                if (vec.empty())
+                {
+                    for (ObjectGuid const& eg : itGrp->second.EscortGuids)
+                        ObjConfig::EscortToBossGuid.erase(eg.GetRawValue());
+                    ObjConfig::CouncilGroups.erase(itGrp);
+                }
+            }
+        }
+
+        auto it = ObjConfig::ActiveBounties.find(raw);
+        if (it != ObjConfig::ActiveBounties.end())
+        {
+            for (ObjectGuid const& eg : it->second.EscortGuids)
+                ObjConfig::EscortToBossGuid.erase(eg.GetRawValue());
+            ObjConfig::ActiveBounties.erase(it);
+        }
+    }
+
+    // Releases leased RAM carrier template cleanly only when the last corpse/unit leaves the world
+    ReleaseCarrierByGuid(raw);
 }
 
-//--------------------------------------------------------------------------------------------------
-// UnitScript: Kill Credit (Playerbot-safe) & Wanted Bounty Combat Buffs
-//--------------------------------------------------------------------------------------------------
+void Global_Scaling_Objectives_UnitScript::OnUnitEnterCombat(Unit* unit, Unit* victim)
+{
+    if (!unit)
+        return;
+
+    Creature* creature = unit->ToCreature();
+    if (!creature || !creature->IsInWorld())
+        return;
+
+    uint64 raw = creature->GetGUID().GetRawValue();
+    Map* map = creature->FindMap();
+    if (!map)
+        return;
+
+    // If an escort is pulled first by a player/bot/pet, rally its boss (and full council)!
+    ObjectGuid linkedBoss;
+    {
+        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+        auto itEsc = ObjConfig::EscortToBossGuid.find(raw);
+        if (itEsc != ObjConfig::EscortToBossGuid.end())
+            linkedBoss = itEsc->second;
+    }
+    if (linkedBoss && victim && IsPlayerOwnedOrControlled(victim))
+    {
+        if (Creature* boss = map->GetCreature(linkedBoss))
+            if (boss->IsAlive() && !boss->IsInCombat() && boss->AI())
+                boss->AI()->AttackStart(victim);
+        return;
+    }
+
+    // Check if this creature is an active Bounty / Council member
+    bool isBounty = false;
+    uint32 soundId = 0, shakeId = 0, weatherType = 0;
+    float weatherGrade = 0.0f;
+    std::string yellAggro;
+    std::vector<ObjectGuid> escorts;
+    std::vector<ObjectGuid> councilPartners;
+
+    {
+        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+        auto it = ObjConfig::ActiveBounties.find(raw);
+        if (it != ObjConfig::ActiveBounties.end())
+        {
+            isBounty     = true;
+            soundId      = it->second.AggroSound;
+            shakeId      = it->second.CameraShake;
+            weatherType  = it->second.WeatherType;
+            weatherGrade = it->second.WeatherGrade;
+            yellAggro    = it->second.YellAggro;
+            escorts      = it->second.EscortGuids;
+
+            if (it->second.CouncilGroupId != 0)
+            {
+                auto itGrp = ObjConfig::CouncilGroups.find(it->second.CouncilGroupId);
+                if (itGrp != ObjConfig::CouncilGroups.end())
+                {
+                    councilPartners = itGrp->second.BossGuids;
+                    if (escorts.empty())
+                        escorts = itGrp->second.EscortGuids;
+                }
+            }
+        }
+    }
+
+    if (!isBounty)
+        return;
+
+    if (soundId > 0)
+        creature->PlayDirectSound(soundId);
+    if (!yellAggro.empty())
+        creature->Yell(yellAggro, LANG_UNIVERSAL);
+
+    if (victim && IsPlayerOwnedOrControlled(victim))
+    {
+        for (ObjectGuid const& pg : councilPartners)
+        {
+            if (pg == creature->GetGUID())
+                continue;
+            if (Creature* partner = map->GetCreature(pg))
+                if (partner->IsAlive() && !partner->IsInCombat() && partner->AI())
+                    partner->AI()->AttackStart(victim);
+        }
+
+        for (ObjectGuid const& eg : escorts)
+            if (Creature* esc = map->GetCreature(eg))
+                if (esc->IsAlive() && !esc->IsInCombat() && esc->AI())
+                    esc->AI()->AttackStart(victim);
+    }
+
+    if (shakeId > 0 || weatherType > 0)
+    {
+        auto const& players = map->GetPlayers();
+        for (auto itr = players.begin(); itr != players.end(); ++itr)
+        {
+            Player* p = itr->GetSource();
+            if (!p || !p->GetSession() || IsLikelyBotPlayer(p) || !creature->IsWithinDistInMap(p, 100.0f))
+                continue;
+
+            if (shakeId > 0)
+            {
+                WorldPacket data(SMSG_CAMERA_SHAKE, 8);
+                data << uint32(shakeId) << uint32(0);
+                p->GetSession()->SendPacket(&data);
+            }
+            if (weatherType > 0)
+            {
+                WorldPacket data(SMSG_WEATHER, 9);
+                data << uint32(weatherType) << float(weatherGrade) << uint8(0);
+                p->GetSession()->SendPacket(&data);
+            }
+        }
+    }
+}
+
+void Global_Scaling_Objectives_UnitScript::OnDamage(Unit* attacker, Unit* victim, uint32& damage)
+{
+    if (!victim || damage == 0 || s_syncingSharedHp)
+        return;
+
+    // Anti-one-shot safety ceiling on spawned bounties/escorts (runs AFTER all scaling hooks)
+    if (attacker && attacker != victim && attacker->IsCreature() && IsPlayerOwnedOrControlled(victim) &&
+        IsTrackedSummonedCarrier(attacker->GetGUID().GetRawValue()))
+    {
+        uint32 maxHitPct = 35u;
+        {
+            std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+            maxHitPct = (ObjConfig::Enable && ObjConfig::BountyEnable) ? ObjConfig::BountyMaxHitPctHP : 0u;
+        }
+        if (maxHitPct > 0u)
+        {
+            uint32 maxAllowed = std::max<uint32>(1u, static_cast<uint32>(
+                static_cast<double>(victim->GetMaxHealth()) * (static_cast<double>(maxHitPct) / 100.0)));
+            if (damage > maxAllowed)
+                damage = maxAllowed;
+        }
+    }
+
+    Creature* cVic = victim->ToCreature();
+    if (!cVic || !cVic->IsInWorld() || !cVic->IsAlive())
+        return;
+
+    // Wild world mobs must never damage or kill spawned bounties/escorts
+    if (attacker && attacker != victim && attacker->IsCreature() && !IsPlayerOwnedOrControlled(attacker) &&
+        IsTrackedSummonedCarrier(cVic->GetGUID().GetRawValue()))
+    {
+        damage = 0;
+        if (Creature* cAtt = attacker->ToCreature())
+        {
+            cAtt->CombatStop(true);
+            cAtt->GetThreatMgr().ResetAllThreat();
+        }
+        if (!cVic->GetVictim() || !IsPlayerOwnedOrControlled(cVic->GetVictim()))
+            cVic->CombatStop(true);
+        return;
+    }
+
+    uint64 raw = cVic->GetGUID().GetRawValue();
+    std::vector<ObjectGuid> partners;
+    {
+        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+        auto itC = ObjConfig::CreatureToCouncilId.find(raw);
+        if (itC == ObjConfig::CreatureToCouncilId.end())
+            return;
+        auto itGrp = ObjConfig::CouncilGroups.find(itC->second);
+        if (itGrp == ObjConfig::CouncilGroups.end() || !itGrp->second.SharedHealth)
+            return;
+        partners = itGrp->second.BossGuids;
+    }
+
+    if (partners.size() <= 1u)
+        return;
+
+    Map* map = cVic->FindMap();
+    if (!map)
+        return;
+
+    uint32 curHp = cVic->GetHealth();
+    uint32 maxHp = std::max<uint32>(1u, cVic->GetMaxHealth());
+    bool lethal  = (damage >= curHp);
+    double targetPct = lethal ? 0.0 : (static_cast<double>(curHp - damage) / static_cast<double>(maxHp));
+
+    SharedHpRecursionGuard guard(s_syncingSharedHp);
+    Unit* killerUnit = attacker ? attacker : victim;
+
+    for (ObjectGuid const& pg : partners)
+    {
+        if (pg == cVic->GetGUID())
+            continue;
+        Creature* partner = map->GetCreature(pg);
+        if (!partner || !partner->IsInWorld() || !partner->IsAlive() || partner->isDead())
+            continue;
+
+        if (lethal)
+        {
+            Unit::DealDamage(killerUnit, partner, partner->GetHealth(), nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NORMAL, nullptr, false);
+        }
+        else
+        {
+            uint32 pMax = std::max<uint32>(1u, partner->GetMaxHealth());
+            uint32 desiredHp = std::max<uint32>(1u, static_cast<uint32>(std::round(static_cast<double>(pMax) * targetPct)));
+            if (desiredHp < partner->GetHealth())
+                partner->SetHealth(desiredHp);
+        }
+    }
+}
+
 void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
 {
     if (!unit)
@@ -1255,46 +4644,161 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
     if (!map)
         return;
 
-    bool modOn = false, zoneOn = false, bountyOn = false, dunOn = false, raidOn = false, dailyOn = false, autoGen = true;
-    uint32 zoneGold = 25, zoneEmb = 1, bountyGold = 40, bountyEmb = 2, dunGold = 60, dunEmb = 3, raidGold = 120, raidEmb = 5;
-    {
-        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
-        modOn      = ObjConfig::Enable && (ObjConfig::ExcludedMaps.count(map->GetId()) == 0);
-        zoneOn     = ObjConfig::ZoneEnable;
-        bountyOn   = ObjConfig::BountyEnable;
-        dunOn      = ObjConfig::DungeonEnable;
-        raidOn     = ObjConfig::RaidEnable;
-        dailyOn    = ObjConfig::DailyEnable;
-        autoGen    = ObjConfig::AutoGenerateOnEnter;
-        zoneGold   = ObjConfig::ZoneGold;
-        zoneEmb    = ObjConfig::ZoneEmblems;
-        bountyGold = ObjConfig::BountyGold;
-        bountyEmb  = ObjConfig::BountyEmblems;
-        dunGold    = ObjConfig::DungeonGold;
-        dunEmb     = ObjConfig::DungeonEmblems;
-        raidGold   = ObjConfig::RaidGold;
-        raidEmb    = ObjConfig::RaidEmblems;
-    }
-
+    // Extract active bounty & council data
     uint64 killedGuidRaw = killed->GetGUID().GetRawValue();
+    bool wasBounty = false;
+    uint8 killedTier = 1;
+    uint8 killedAffixMask = 0;
+    uint64 councilId = 0;
+    bool councilShared = false;
+    std::string deathYell;
+    std::string councilDisplayName;
+    std::vector<ObjConfig::BountyDonorLootDef> donorLoot;
+    std::vector<ObjConfig::BountyBonusItemDef> bonusItems;
+    std::vector<ObjectGuid> councilPartnersSnapshot;
+
     {
         std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
-        ObjConfig::ActiveBountyRefCount.erase(killedGuidRaw);
+        ObjConfig::EscortToBossGuid.erase(killedGuidRaw);
+        auto it = ObjConfig::ActiveBounties.find(killedGuidRaw);
+        if (it != ObjConfig::ActiveBounties.end())
+        {
+            wasBounty       = true;
+            killedTier      = it->second.Tier;
+            killedAffixMask = it->second.AffixMask;
+            deathYell       = it->second.YellDeath;
+            donorLoot       = std::move(it->second.DonorLoot);
+            bonusItems      = std::move(it->second.BonusItems);
+            councilId       = it->second.CouncilGroupId;
+            for (ObjectGuid const& eg : it->second.EscortGuids)
+                ObjConfig::EscortToBossGuid.erase(eg.GetRawValue());
+            ObjConfig::ActiveBounties.erase(it);
+        }
+
+        if (councilId != 0)
+        {
+            ObjConfig::CreatureToCouncilId.erase(killedGuidRaw);
+            auto itGrp = ObjConfig::CouncilGroups.find(councilId);
+            if (itGrp != ObjConfig::CouncilGroups.end())
+            {
+                councilShared           = itGrp->second.SharedHealth;
+                killedTier              = itGrp->second.Tier;
+                killedAffixMask         = itGrp->second.AffixMask;
+                councilDisplayName      = itGrp->second.DisplayName;
+                councilPartnersSnapshot = itGrp->second.BossGuids;
+                if (!itGrp->second.DonorLoot.empty())
+                    donorLoot = itGrp->second.DonorLoot;
+                if (!itGrp->second.BonusItems.empty())
+                    bonusItems = itGrp->second.BonusItems;
+            }
+        }
+    }
+
+    if (wasBounty && !deathYell.empty())
+        killed->Yell(deathYell, LANG_UNIVERSAL);
+
+    // If SharedHealth council died via GM .die (bypassing OnDamage), finish remaining partners cleanly
+    if (councilId != 0 && councilShared && !s_syncingSharedHp)
+    {
+        SharedHpRecursionGuard guard(s_syncingSharedHp);
+        Unit* killerUnit = killer ? killer : killed;
+        for (ObjectGuid const& pg : councilPartnersSnapshot)
+        {
+            if (pg == killed->GetGUID())
+                continue;
+            if (Creature* partner = map->GetCreature(pg))
+                if (partner->IsInWorld() && partner->IsAlive() && !partner->isDead())
+                    Unit::DealDamage(killerUnit, partner, partner->GetHealth(), nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NORMAL, nullptr, false);
+        }
+    }
+
+    // Check remaining alive council bosses
+    Creature* nextAliveCouncilBoss = nullptr;
+    uint8 aliveCouncilRemaining = 0;
+    if (councilId != 0)
+    {
+        for (ObjectGuid const& pg : councilPartnersSnapshot)
+        {
+            if (pg == killed->GetGUID())
+                continue;
+            if (Creature* partner = map->GetCreature(pg))
+            {
+                if (partner->IsInWorld() && partner->IsAlive() && !partner->isDead())
+                {
+                    ++aliveCouncilRemaining;
+                    if (!nextAliveCouncilBoss)
+                        nextAliveCouncilBoss = partner;
+                }
+            }
+        }
+    }
+
+    bool shouldGrantBountyReward = wasBounty;
+    if (councilId != 0)
+    {
+        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+        auto itGrp = ObjConfig::CouncilGroups.find(councilId);
+        if (itGrp == ObjConfig::CouncilGroups.end())
+        {
+            shouldGrantBountyReward = false;
+        }
+        else if (aliveCouncilRemaining > 0 && !councilShared)
+        {
+            shouldGrantBountyReward = false;
+        }
+        else if (itGrp->second.Rewarded)
+        {
+            shouldGrantBountyReward = false;
+        }
+        else
+        {
+            itGrp->second.Rewarded = true;
+            shouldGrantBountyReward = true;
+        }
+
+        if (aliveCouncilRemaining == 0 && itGrp != ObjConfig::CouncilGroups.end())
+        {
+            for (ObjectGuid const& eg : itGrp->second.EscortGuids)
+                ObjConfig::EscortToBossGuid.erase(eg.GetRawValue());
+            ObjConfig::CouncilGroups.erase(itGrp);
+        }
+    }
+
+    bool modOn = false, zoneOn = false, bountyOn = false, dunOn = false, raidOn = false, dailyOn = false, autoGen = true;
+    uint32 zoneGold = 25, zoneEmb = 1, dunGold = 60, dunEmb = 3, raidGold = 120, raidEmb = 5;
+    uint32 tierGold[4] = { 0, 35, 65, 120 };
+    uint32 tierEmb[4]  = { 0, 1, 3, 5 };
+    uint32 afxBonusPct = 25, afxBonusEmb = 1;
+    {
+        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+        modOn       = ObjConfig::Enable && (ObjConfig::ExcludedMaps.count(map->GetId()) == 0);
+        zoneOn      = ObjConfig::ZoneEnable;
+        bountyOn    = ObjConfig::BountyEnable;
+        dunOn       = ObjConfig::DungeonEnable;
+        raidOn      = ObjConfig::RaidEnable;
+        dailyOn     = ObjConfig::DailyEnable;
+        autoGen     = ObjConfig::AutoGenerateOnEnter;
+        zoneGold    = ObjConfig::ZoneGold;
+        zoneEmb     = ObjConfig::ZoneEmblems;
+        dunGold     = ObjConfig::DungeonGold;
+        dunEmb      = ObjConfig::DungeonEmblems;
+        raidGold    = ObjConfig::RaidGold;
+        raidEmb     = ObjConfig::RaidEmblems;
+        for (int i = 1; i <= 3; ++i) { tierGold[i] = ObjConfig::TierGold[i]; tierEmb[i] = ObjConfig::TierEmblems[i]; }
+        afxBonusPct = ObjConfig::BountyAffixRewardBonusPct;
+        afxBonusEmb = ObjConfig::BountyAffixBonusEmblems;
     }
 
     if (!modOn)
         return;
 
-    // Resolve killer player (works even if a pet or Playerbot landed the killing blow)
     Player* killerPlayer = nullptr;
     if (killer)
     {
         killerPlayer = killer->ToPlayer();
         if (!killerPlayer)
-        {
             if (Unit* owner = killer->GetCharmerOrOwner())
                 killerPlayer = owner->ToPlayer();
-        }
     }
 
     Group const* killerGroup = killerPlayer ? killerPlayer->GetGroup() : nullptr;
@@ -1365,26 +4869,62 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
             }
         }
 
-        // 2. Wanted Bounty Hunt
-        if (bountyOn)
+        // 2. Wanted Bounty Hunt & Multi-Boss Councils
+        if (bountyOn && wasBounty)
         {
-            bool bountyCompletedNow = false;
-            std::string bountyName;
+            if (councilId != 0 && aliveCouncilRemaining > 0 && !councilShared && nextAliveCouncilBoss)
             {
-                std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
-                auto& b = ObjConfig::PlayerStates[pGuid].Bounty;
-                if (b.Active && b.TargetGuid == killed->GetGUID())
+                bool updatedCouncil = false;
                 {
-                    bountyCompletedNow = true;
-                    bountyName = b.TargetName;
-                    b = ObjConfig::BountyState{};
+                    std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                    auto& b = ObjConfig::PlayerStates[pGuid].Bounty;
+                    if (b.Active && b.CouncilGroupId == councilId)
+                    {
+                        b.TargetGuid   = nextAliveCouncilBoss->GetGUID();
+                        b.TargetName   = nextAliveCouncilBoss->GetName();
+                        b.CouncilAlive = aliveCouncilRemaining;
+                        updatedCouncil = true;
+                    }
+                }
+                if (updatedCouncil && player->GetSession())
+                {
+                    ChatHandler(player->GetSession()).PSendSysMessage(
+                        "|cff33ccff[Objectives]|r Council member |cffffaa33{}|r defeated ({} remaining)!",
+                        killed->GetName(), static_cast<uint32>(aliveCouncilRemaining));
                 }
             }
-
-            if (bountyCompletedNow)
+            else if (shouldGrantBountyReward)
             {
-                AwardObjectiveCompletion(player, "Bounty Hunt", bountyName, bountyGold, bountyEmb, 2);
-                AdvanceDailyContracts(player, ObjConfig::DAILY_COMPLETE_BOUNTY);
+                bool matchedPlayerBounty = false;
+                std::string bountyName = councilDisplayName.empty() ? killed->GetName() : councilDisplayName;
+                {
+                    std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                    auto& b = ObjConfig::PlayerStates[pGuid].Bounty;
+                    bool sameTarget = (b.TargetGuid == killed->GetGUID()) || (councilId != 0 && b.CouncilGroupId == councilId);
+                    if (b.Active && sameTarget)
+                    {
+                        matchedPlayerBounty = true;
+                        if (councilDisplayName.empty())
+                            bountyName = b.TargetName;
+                        b = ObjConfig::BountyState{};
+                    }
+                }
+
+                if (matchedPlayerBounty || killedTier >= 2)
+                {
+                    uint8 tIdx = std::clamp<uint8>(killedTier, 1, 3);
+                    uint32 afxCnt = CountBountyAffixBits(killedAffixMask);
+                    float extraMult = 1.0f + (static_cast<float>(afxCnt * afxBonusPct) / 100.0f);
+                    uint32 finalEmb = tierEmb[tIdx] + ((afxCnt >= 2u) ? afxBonusEmb : 0u);
+                    std::string labelName = bountyName;
+                    if (afxCnt > 0)
+                        labelName += " [" + FormatBountyAffixNames(killedAffixMask) + "]";
+
+                    std::string kindLbl = std::string("T") + std::to_string(static_cast<uint32>(tIdx)) + " " + GetTierLabel(tIdx);
+                    AwardObjectiveCompletion(player, kindLbl.c_str(), labelName, tierGold[tIdx], finalEmb, 2, extraMult);
+                    GrantBountyDonorAndBonusLoot(player, donorLoot, bonusItems);
+                    AdvanceDailyContracts(player, ObjConfig::DAILY_COMPLETE_BOUNTY);
+                }
             }
         }
 
@@ -1401,12 +4941,11 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
                 auto& inst = st.Instance;
                 if (inst.Active && !inst.Completed && inst.MapId == mapId && inst.InstanceId == instId)
                 {
-                    if (isBoss)
+                    if (isBoss && !wasBounty)
                     {
-                        if (inst.BossProgress < inst.BossGoal)
-                            ++inst.BossProgress;
+                        if (inst.BossProgress < inst.BossGoal) ++inst.BossProgress;
                     }
-                    else if (!inst.IsRaid && inst.TrashProgress < inst.TrashGoal)
+                    else if (!inst.IsRaid && !wasBounty && inst.TrashProgress < inst.TrashGoal)
                     {
                         ++inst.TrashProgress;
                     }
@@ -1414,46 +4953,67 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
                     if (inst.TrashProgress >= inst.TrashGoal && inst.BossProgress >= inst.BossGoal)
                     {
                         inst.Completed = true;
-                        if (instId != 0)
-                            st.CompletedInstanceIds.insert(instId);
+                        if (instId != 0) st.CompletedInstanceIds.insert(instId);
                         instCompletedNow = true;
                     }
                 }
             }
 
             if (instCompletedNow)
-            {
-                if (wasRaid)
-                    AwardObjectiveCompletion(player, "Raid Objective", "Raid Conquest", raidGold, raidEmb, 3);
-                else
-                    AwardObjectiveCompletion(player, "Dungeon Objective", "Dungeon Expedition", dunGold, dunEmb, 3);
-            }
+                AwardObjectiveCompletion(player, wasRaid ? "Raid Objective" : "Dungeon Objective",
+                    wasRaid ? "Raid Conquest" : "Dungeon Expedition",
+                    wasRaid ? raidGold : dunGold, wasRaid ? raidEmb : dunEmb, 3);
         }
 
         // 4. Daily Contracts
         if (dailyOn)
         {
             AdvanceDailyContracts(player, ObjConfig::DAILY_SLAY_ANY);
-            if (killedType >= 1u && killedType <= 13u)
-                AdvanceDailyContracts(player, ObjConfig::DAILY_SLAY_TYPE, killedType);
-            if (isEliteOrRare)
-                AdvanceDailyContracts(player, ObjConfig::DAILY_SLAY_ELITES);
-            if (isBoss && isDun)
-                AdvanceDailyContracts(player, ObjConfig::DAILY_DUNGEON_BOSSES);
-            if (isBoss && isRaid)
-                AdvanceDailyContracts(player, ObjConfig::DAILY_RAID_BOSSES);
+            if (killedType >= 1u && killedType <= 13u) AdvanceDailyContracts(player, ObjConfig::DAILY_SLAY_TYPE, killedType);
+            if (isEliteOrRare) AdvanceDailyContracts(player, ObjConfig::DAILY_SLAY_ELITES);
+            if (isBoss && isDun && !wasBounty) AdvanceDailyContracts(player, ObjConfig::DAILY_DUNGEON_BOSSES);
+            if (isBoss && isRaid && !wasBounty) AdvanceDailyContracts(player, ObjConfig::DAILY_RAID_BOSSES);
         }
 
         SendAddonObjectivesSync(player);
     }
 }
 
-static bool IsActiveBountyCreature(Creature const* creature)
+static bool TryGetActiveBountyInfo(Creature const* creature, uint8& outTier, uint8& outAffixMask, bool& outShadowShroudActive, uint8* outCouncilSize = nullptr)
 {
+    outTier = 1;
+    outAffixMask = 0;
+    outShadowShroudActive = false;
+    if (outCouncilSize)
+        *outCouncilSize = 1;
     if (!creature)
         return false;
+
+    uint64 nowMs = GetSteadyNowMs();
     std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
-    return ObjConfig::ActiveBountyRefCount.count(creature->GetGUID().GetRawValue()) > 0;
+    auto it = ObjConfig::ActiveBounties.find(creature->GetGUID().GetRawValue());
+    if (it == ObjConfig::ActiveBounties.end())
+        return false;
+
+    outTier               = std::clamp<uint8>(it->second.Tier, 1, 3);
+    outAffixMask          = it->second.AffixMask;
+    outShadowShroudActive = (it->second.ShadowShroudUntilMs > nowMs);
+    if (outCouncilSize)
+        *outCouncilSize = std::max<uint8>(1u, it->second.CouncilSize);
+    return true;
+}
+
+static bool IsUnitVenomWeakened(Unit const* unit)
+{
+    if (!unit)
+        return false;
+    uint64 nowMs = GetSteadyNowMs();
+    std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+    auto it = ObjConfig::UnitVenomUntilMs.find(unit->GetGUID().GetRawValue());
+    if (it == ObjConfig::UnitVenomUntilMs.end())
+        return false;
+    if (it->second <= nowMs) { ObjConfig::UnitVenomUntilMs.erase(it); return false; }
+    return true;
 }
 
 void Global_Scaling_Objectives_UnitScript::ModifyMeleeDamage(Unit* target, Unit* attacker, uint32& damage)
@@ -1461,24 +5021,70 @@ void Global_Scaling_Objectives_UnitScript::ModifyMeleeDamage(Unit* target, Unit*
     if (!target || !attacker || damage == 0)
         return;
 
-    uint32 dmgPct = 0, redPct = 0;
+    if (Creature* cVic = target->ToCreature())
+    {
+        if (attacker != target && attacker->IsCreature() && !IsPlayerOwnedOrControlled(attacker) &&
+            IsTrackedSummonedCarrier(cVic->GetGUID().GetRawValue()))
+        {
+            damage = 0;
+            return;
+        }
+    }
+
+    uint32 tDmg[4] = { 0, 10, 20, 35 };
+    uint32 tRed[4] = { 0, 15, 30, 45 };
+    bool afxOn = true;
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
         if (!ObjConfig::Enable || !ObjConfig::BountyEnable)
             return;
-        dmgPct = ObjConfig::BountyDmgPct;
-        redPct = ObjConfig::BountyRedPct;
+        for (int i = 1; i <= 3; ++i) { tDmg[i] = ObjConfig::TierDmgPct[i]; tRed[i] = ObjConfig::TierRedPct[i]; }
+        afxOn = ObjConfig::BountyAffixesEnable;
     }
 
-    if (dmgPct > 0)
-        if (Creature const* cAtt = attacker->ToCreature())
-            if (IsActiveBountyCreature(cAtt))
-                damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * (1.0 + static_cast<double>(dmgPct) / 100.0)));
+    if (afxOn && IsPlayerOwnedOrControlled(attacker) && IsUnitVenomWeakened(attacker))
+        damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * 0.88));
 
-    if (redPct > 0)
-        if (Creature const* cVic = target->ToCreature())
-            if (IsActiveBountyCreature(cVic))
-                damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * std::max(0.10, 1.0 - static_cast<double>(redPct) / 100.0)));
+    if (Creature const* cAtt = attacker->ToCreature())
+    {
+        uint8 tier = 1, afxMask = 0;
+        bool shroud = false;
+        if (TryGetActiveBountyInfo(cAtt, tier, afxMask, shroud))
+        {
+            if (tDmg[tier] > 0)
+                damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * (1.0 + static_cast<double>(tDmg[tier]) / 100.0)));
+
+            if (afxOn && (afxMask & ObjConfig::BAFX_VENOMOUS) != 0 && IsPlayerOwnedOrControlled(target))
+            {
+                std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                ObjConfig::UnitVenomUntilMs[target->GetGUID().GetRawValue()] = GetSteadyNowMs() + 4000ULL;
+            }
+        }
+    }
+
+    if (Creature* cVic = target->ToCreature())
+    {
+        uint8 tier = 1, afxMask = 0;
+        bool shroud = false;
+        if (TryGetActiveBountyInfo(cVic, tier, afxMask, shroud))
+        {
+            double mult = std::max(0.10, 1.0 - static_cast<double>(tRed[tier]) / 100.0);
+            if (afxOn && (afxMask & ObjConfig::BAFX_THORNGUARD) != 0) mult *= 0.90;
+            if (afxOn && shroud) mult *= 0.65;
+
+            if (std::abs(mult - 1.0) > 0.001)
+                damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * mult));
+
+            if (afxOn && (afxMask & ObjConfig::BAFX_THORNGUARD) != 0 && attacker != cVic && attacker->IsAlive())
+            {
+                uint32 rawRefl = static_cast<uint32>(static_cast<double>(damage) * 0.15);
+                uint32 capRefl = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(attacker->GetMaxHealth()) * 0.05));
+                uint32 reflDmg = std::min(rawRefl, capRefl);
+                if (reflDmg > 0)
+                    Unit::DealDamage(cVic, attacker, reflDmg, nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NATURE, nullptr, false);
+            }
+        }
+    }
 }
 
 void Global_Scaling_Objectives_UnitScript::ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const* /*spellInfo*/)
@@ -1486,24 +5092,46 @@ void Global_Scaling_Objectives_UnitScript::ModifySpellDamageTaken(Unit* target, 
     if (!target || !attacker || damage <= 0)
         return;
 
-    uint32 dmgPct = 0, redPct = 0;
+    uint32 tDmg[4] = { 0, 10, 20, 35 };
+    uint32 tRed[4] = { 0, 15, 30, 45 };
+    bool afxOn = true;
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
         if (!ObjConfig::Enable || !ObjConfig::BountyEnable)
             return;
-        dmgPct = ObjConfig::BountyDmgPct;
-        redPct = ObjConfig::BountyRedPct;
+        for (int i = 1; i <= 3; ++i) { tDmg[i] = ObjConfig::TierDmgPct[i]; tRed[i] = ObjConfig::TierRedPct[i]; }
+        afxOn = ObjConfig::BountyAffixesEnable;
     }
 
-    if (dmgPct > 0)
-        if (Creature const* cAtt = attacker->ToCreature())
-            if (IsActiveBountyCreature(cAtt))
-                damage = std::max<int32>(1, static_cast<int32>(static_cast<double>(damage) * (1.0 + static_cast<double>(dmgPct) / 100.0)));
+    if (afxOn && IsPlayerOwnedOrControlled(attacker) && IsUnitVenomWeakened(attacker))
+        damage = std::max<int32>(1, static_cast<int32>(static_cast<double>(damage) * 0.88));
 
-    if (redPct > 0)
-        if (Creature const* cVic = target->ToCreature())
-            if (IsActiveBountyCreature(cVic))
-                damage = std::max<int32>(1, static_cast<int32>(static_cast<double>(damage) * std::max(0.10, 1.0 - static_cast<double>(redPct) / 100.0)));
+    if (Creature const* cAtt = attacker->ToCreature())
+    {
+        uint8 tier = 1, afxMask = 0, cSize = 1;
+        bool shroud = false;
+        if (TryGetActiveBountyInfo(cAtt, tier, afxMask, shroud, &cSize))
+        {
+            double mult = 1.0 + static_cast<double>(tDmg[tier]) / 100.0;
+            if (cSize > 1u)
+                mult *= std::max(0.60, 1.0 / std::pow(static_cast<double>(cSize), 0.35));
+            if (std::abs(mult - 1.0) > 0.001)
+                damage = std::max<int32>(1, static_cast<int32>(static_cast<double>(damage) * mult));
+        }
+    }
+    if (Creature const* cVic = target->ToCreature())
+    {
+        uint8 tier = 1, afxMask = 0;
+        bool shroud = false;
+        if (TryGetActiveBountyInfo(cVic, tier, afxMask, shroud))
+        {
+            double mult = std::max(0.10, 1.0 - static_cast<double>(tRed[tier]) / 100.0);
+            if (afxOn && (afxMask & ObjConfig::BAFX_THORNGUARD) != 0) mult *= 0.90;
+            if (afxOn && shroud) mult *= 0.65;
+            if (std::abs(mult - 1.0) > 0.001)
+                damage = std::max<int32>(1, static_cast<int32>(static_cast<double>(damage) * mult));
+        }
+    }
 }
 
 void Global_Scaling_Objectives_UnitScript::ModifyPeriodicDamageAurasTick(Unit* target, Unit* attacker, uint32& damage, SpellInfo const* /*spellInfo*/)
@@ -1511,29 +5139,47 @@ void Global_Scaling_Objectives_UnitScript::ModifyPeriodicDamageAurasTick(Unit* t
     if (!target || !attacker || damage == 0)
         return;
 
-    uint32 dmgPct = 0, redPct = 0;
+    uint32 tDmg[4] = { 0, 10, 20, 35 };
+    uint32 tRed[4] = { 0, 15, 30, 45 };
+    bool afxOn = true;
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
         if (!ObjConfig::Enable || !ObjConfig::BountyEnable)
             return;
-        dmgPct = ObjConfig::BountyDmgPct;
-        redPct = ObjConfig::BountyRedPct;
+        for (int i = 1; i <= 3; ++i) { tDmg[i] = ObjConfig::TierDmgPct[i]; tRed[i] = ObjConfig::TierRedPct[i]; }
+        afxOn = ObjConfig::BountyAffixesEnable;
     }
 
-    if (dmgPct > 0)
-        if (Creature const* cAtt = attacker->ToCreature())
-            if (IsActiveBountyCreature(cAtt))
-                damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * (1.0 + static_cast<double>(dmgPct) / 100.0)));
+    if (afxOn && IsPlayerOwnedOrControlled(attacker) && IsUnitVenomWeakened(attacker))
+        damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * 0.88));
 
-    if (redPct > 0)
-        if (Creature const* cVic = target->ToCreature())
-            if (IsActiveBountyCreature(cVic))
-                damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * std::max(0.10, 1.0 - static_cast<double>(redPct) / 100.0)));
+    if (Creature const* cAtt = attacker->ToCreature())
+    {
+        uint8 tier = 1, afxMask = 0;
+        bool shroud = false;
+        if (TryGetActiveBountyInfo(cAtt, tier, afxMask, shroud) && tDmg[tier] > 0)
+            damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * (1.0 + static_cast<double>(tDmg[tier]) / 100.0)));
+    }
+
+    if (Creature const* cVic = target->ToCreature())
+    {
+        uint8 tier = 1, afxMask = 0;
+        bool shroud = false;
+        if (TryGetActiveBountyInfo(cVic, tier, afxMask, shroud))
+        {
+            double mult = std::max(0.10, 1.0 - static_cast<double>(tRed[tier]) / 100.0);
+            if (afxOn && (afxMask & ObjConfig::BAFX_THORNGUARD) != 0) mult *= 0.90;
+            if (afxOn && shroud) mult *= 0.65;
+            if (std::abs(mult - 1.0) > 0.001)
+                damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * mult));
+        }
+    }
 }
 
-//--------------------------------------------------------------------------------------------------
-// PlayerScript: Login, Logout, Map/Zone Transitions
-//--------------------------------------------------------------------------------------------------
+//==================================================================================================
+// PlayerScript
+//==================================================================================================
+
 void Global_Scaling_Objectives_PlayerScript::OnPlayerLogin(Player* player)
 {
     if (!player || IsLikelyBotPlayer(player))
@@ -1545,9 +5191,7 @@ void Global_Scaling_Objectives_PlayerScript::OnPlayerLogin(Player* player)
     player->m_Events.AddEvent(new ObjCallbackEvent(
         [player]()
         {
-            if (!player || !player->IsInWorld())
-                return;
-
+            if (!player || !player->IsInWorld()) return;
             bool autoGen = true;
             {
                 std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
@@ -1568,12 +5212,13 @@ void Global_Scaling_Objectives_PlayerScript::OnPlayerLogout(Player* player)
     if (!player)
         return;
 
-    ClearPlayerBounty(player);
+    ClearPlayerBounty(player, false);
 
     uint64 guid = player->GetGUID().GetRawValue();
     {
         std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
         ObjConfig::PlayerStates.erase(guid);
+        ObjConfig::UnitVenomUntilMs.erase(guid);
     }
     {
         std::lock_guard<std::mutex> lock(ObjConfig::AddonMutex);
@@ -1586,14 +5231,12 @@ void Global_Scaling_Objectives_PlayerScript::OnPlayerMapChanged(Player* player)
     if (!player || IsLikelyBotPlayer(player))
         return;
 
-    ClearPlayerBounty(player);
+    ClearPlayerBounty(player, false);
 
     player->m_Events.AddEvent(new ObjCallbackEvent(
         [player]()
         {
-            if (!player || !player->IsInWorld())
-                return;
-
+            if (!player || !player->IsInWorld()) return;
             bool autoGen = true;
             {
                 std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
@@ -1624,9 +5267,10 @@ void Global_Scaling_Objectives_PlayerScript::OnPlayerUpdateZone(Player* player, 
         TryStartZoneObjectiveForPlayer(player, false);
 }
 
-//--------------------------------------------------------------------------------------------------
+//==================================================================================================
 // CommandScript: .gsobj
-//--------------------------------------------------------------------------------------------------
+//==================================================================================================
+
 Acore::ChatCommands::ChatCommandTable global_scaling_objectives_commandscript::GetCommands() const
 {
     using namespace Acore::ChatCommands;
@@ -1640,6 +5284,8 @@ Acore::ChatCommands::ChatCommandTable global_scaling_objectives_commandscript::G
         { "reroll",      HandleRerollCommand,      SEC_PLAYER,        Console::No },
         { "resetstreak", HandleResetStreakCommand, SEC_PLAYER,        Console::No },
         { "toggle",      HandleToggleCommand,      SEC_ADMINISTRATOR, Console::No },
+        { "reload",      HandleReloadCommand,      SEC_ADMINISTRATOR, Console::Yes },
+        { "export",      HandleExportCommand,      SEC_ADMINISTRATOR, Console::Yes },
         { "set",         HandleSetCommand,         SEC_ADMINISTRATOR, Console::No }
     };
 
@@ -1649,26 +5295,39 @@ Acore::ChatCommands::ChatCommandTable global_scaling_objectives_commandscript::G
 
 bool global_scaling_objectives_commandscript::HandleInfoCommand(ChatHandler* handler)
 {
-    bool en, zOn, bOn, dOn, rOn, daOn, stOn;
-    uint32 embId, stPct, stMax;
+    bool en, zOn, bOn, bAfxOn, dOn, rOn, daOn, stOn, neut, esc, instAllow;
+    uint32 embId, stPct, stMax, bAfxCnt, mode, autoInt;
+    size_t presetCount;
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
-        en    = ObjConfig::Enable;
-        zOn   = ObjConfig::ZoneEnable;
-        bOn   = ObjConfig::BountyEnable;
-        dOn   = ObjConfig::DungeonEnable;
-        rOn   = ObjConfig::RaidEnable;
-        daOn  = ObjConfig::DailyEnable;
-        embId = ObjConfig::EmblemItemId;
-        stOn  = ObjConfig::StreakEnable;
-        stPct = ObjConfig::StreakBonusPct;
-        stMax = ObjConfig::StreakMax;
+        en          = ObjConfig::Enable;
+        zOn         = ObjConfig::ZoneEnable;
+        bOn         = ObjConfig::BountyEnable;
+        mode        = ObjConfig::BountySpawnMode;
+        neut        = ObjConfig::BountyNeutralUntilAttacked;
+        esc         = ObjConfig::BountyEscortsEnable;
+        instAllow   = ObjConfig::BountyAllowInInstances;
+        autoInt     = ObjConfig::BountyAutoSpawnIntervalSec;
+        bAfxOn      = ObjConfig::BountyAffixesEnable;
+        bAfxCnt     = ObjConfig::BountyAffixesCount;
+        dOn         = ObjConfig::DungeonEnable;
+        rOn         = ObjConfig::RaidEnable;
+        daOn        = ObjConfig::DailyEnable;
+        embId       = ObjConfig::EmblemItemId;
+        stOn        = ObjConfig::StreakEnable;
+        stPct       = ObjConfig::StreakBonusPct;
+        stMax       = ObjConfig::StreakMax;
+        presetCount = ObjConfig::Presets.size();
     }
 
-    handler->PSendSysMessage("--- Global Scaling Objectives Info ---");
-    handler->PSendSysMessage("Status: {} | Zone: {} | Bounty: {} | Dungeon: {} | Raid: {} | Dailies: {}",
+    handler->PSendSysMessage("--- Global Scaling Objectives v2.1.0 Info ---");
+    handler->PSendSysMessage("Status: {} | Zone: {} | Bounty: {} ({}) | Dun: {} | Raid: {} | Dailies: {}",
         en ? "ENABLED" : "DISABLED", zOn ? "ON" : "OFF", bOn ? "ON" : "OFF",
+        mode == 1 ? "TempSummon Nemesis" : "Promote Existing",
         dOn ? "ON" : "OFF", rOn ? "ON" : "OFF", daOn ? "ON" : "OFF");
+    handler->PSendSysMessage("Bounties -> Presets: {} | Neutral: {} | Escorts: {} | InInstances: {} | Affixes: {} (x{}) | AutoSpawn: {}s",
+        presetCount, neut ? "YES" : "NO", esc ? "YES" : "NO", instAllow ? "YES" : "NO",
+        bAfxOn ? "ON" : "OFF", bAfxCnt, autoInt);
     handler->PSendSysMessage("Rewards -> Emblem ItemID: {} | Streak Bonus: {} (+{}% per stack, max {})",
         embId, stOn ? "ON" : "OFF", stPct, stMax);
     return true;
@@ -1692,7 +5351,13 @@ bool global_scaling_objectives_commandscript::HandleStatusCommand(ChatHandler* h
     if (st.Zone.Active)
         handler->PSendSysMessage("  [Zone] {} ({}/{}) {}", st.Zone.Title, st.Zone.Progress, st.Zone.Goal, st.Zone.Completed ? "[DONE]" : "");
     if (st.Bounty.Active)
-        handler->PSendSysMessage("  [Bounty] {} ({} yd {}, {}% HP)", st.Bounty.TargetName, st.Bounty.LastDist, st.Bounty.LastDir, st.Bounty.LastHpPct);
+    {
+        std::string afxStr = FormatBountyAffixNames(st.Bounty.AffixMask);
+        handler->PSendSysMessage("  [T{} {}] {}{} ({} yd {}, {}% HP, {}s left)",
+            static_cast<uint32>(st.Bounty.Tier), GetTierLabel(st.Bounty.Tier),
+            st.Bounty.TargetName, afxStr.empty() ? "" : (" [" + afxStr + "]"),
+            st.Bounty.LastDist, st.Bounty.LastDir, st.Bounty.LastHpPct, st.Bounty.LastRemSec);
+    }
     if (st.Instance.Active)
         handler->PSendSysMessage("  [{}] Trash {}/{} | Bosses {}/{} {}",
             st.Instance.IsRaid ? "Raid" : "Dungeon",
@@ -1721,7 +5386,31 @@ bool global_scaling_objectives_commandscript::HandleSyncCommand(ChatHandler* han
     return true;
 }
 
-bool global_scaling_objectives_commandscript::HandleBountyCommand(ChatHandler* handler, Optional<std::string> actionArg)
+bool global_scaling_objectives_commandscript::HandleReloadCommand(ChatHandler* handler)
+{
+    size_t count = LoadAllBountyPresetsFromDisk();
+    BroadcastAddonConfigToAll();
+    handler->PSendSysMessage("|cff33ccff[Objectives]|r Reloaded {} bounty presets from .ini folders.", count);
+    return true;
+}
+
+bool global_scaling_objectives_commandscript::HandleExportCommand(ChatHandler* handler, Optional<std::string> forceArg)
+{
+    bool force = forceArg && (ToLowerCopy(TrimCopy(*forceArg)) == "force");
+    std::string dir;
+    {
+        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+        dir = ObjConfig::BountiesDir;
+    }
+
+    uint32 written = ExportDefaultBountyPresets(dir, force);
+    size_t total = LoadAllBountyPresetsFromDisk();
+    BroadcastAddonConfigToAll();
+    handler->PSendSysMessage("|cff33ccff[Objectives]|r Exported {} preset file(s) into '{}' (loaded {} active presets).", written, dir, total);
+    return true;
+}
+
+bool global_scaling_objectives_commandscript::HandleBountyCommand(ChatHandler* handler, Optional<std::string> actionArg, Optional<std::string> extraArg)
 {
     Player* player = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr;
     if (!player)
@@ -1730,13 +5419,32 @@ bool global_scaling_objectives_commandscript::HandleBountyCommand(ChatHandler* h
     std::string act = actionArg ? ToLowerCopy(TrimCopy(*actionArg)) : "scan";
     if (act == "clear" || act == "cancel" || act == "off")
     {
-        ClearPlayerBounty(player);
+        ClearPlayerBounty(player, false);
         SendAddonObjectivesSync(player);
         handler->PSendSysMessage("|cff33ccff[Objectives]|r Active bounty cleared.");
         return true;
     }
 
-    TryStartBountyForPlayer(player, true);
+    uint8 reqTier = 0;
+    std::string reqName;
+    if (act == "1" || act == "2" || act == "3")
+    {
+        reqTier = static_cast<uint8>(std::stoul(act));
+    }
+    else if (extraArg)
+    {
+        std::string ex = TrimCopy(*extraArg);
+        if (ex == "1" || ex == "2" || ex == "3")
+            reqTier = static_cast<uint8>(std::stoul(ex));
+        else
+            reqName = ex;
+    }
+    else if (act != "scan" && act != "spawn")
+    {
+        reqName = TrimCopy(*actionArg);
+    }
+
+    TryStartBountyForPlayer(player, true, reqTier, reqName);
     return true;
 }
 
@@ -1752,7 +5460,7 @@ bool global_scaling_objectives_commandscript::HandleRerollCommand(ChatHandler* h
     if (sc == "zone" || sc == "all")
         TryStartZoneObjectiveForPlayer(player, true);
     if (sc == "bounty" || sc == "all")
-        TryStartBountyForPlayer(player, false);
+        TryStartBountyForPlayer(player, false, 0, "");
 
     SendAddonObjectivesSync(player);
     handler->PSendSysMessage("|cff33ccff[Objectives]|r Rerolled '{}' objective(s).", sc);
@@ -1794,9 +5502,9 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
     if (!keyArg)
     {
         handler->PSendSysMessage("Usage: .gsobj set <key> [value]");
-        handler->PSendSysMessage("Toggles: zone, bounty, dungeon, raid, daily, autogen, chat, xp, streak");
-        handler->PSendSysMessage("Goals: zonekills, zoneelites, bountyrad, bountydmg, bountyred, bountyaura, duntrash, dunboss, raidboss, dailycount");
-        handler->PSendSysMessage("Rewards: emblemid, zonegold, zoneemb, bountygold, bountyemb, dungold, dunemb, raidgold, raidemb, dailygold, dailyemb, streakpct, streakmax");
+        handler->PSendSysMessage("Toggles: zone, bounty, bountyaffix, tempsummon, neutral, escorts, ininstances, dungeon, raid, daily, autogen, chat, xp, streak");
+        handler->PSendSysMessage("Bounty/Tiers: bountyrad, maxhitpct, bountyaffixcount, autospawnsec, autospawnchance, t1weight..t3weight, t1dur..t3dur, t1rank..t3rank, t1escrank..t3escrank");
+        handler->PSendSysMessage("Goals/Rewards: zonekills, zoneelites, duntrash, dunboss, raidboss, dailycount, emblemid, zonegold, zoneemb, t1gold, t1emb, t2gold, t2emb, t3gold, t3emb, dungold, dunemb, raidgold, raidemb, dailygold, dailyemb, bountyaffixpct, bountyaffixemb, streakpct, streakmax");
         return true;
     }
 
@@ -1847,38 +5555,70 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
         };
 
         bool ok = false;
-        if (key == "zone")            ok = tBool(ObjConfig::ZoneEnable, "Zone Objectives");
-        else if (key == "bounty")     ok = tBool(ObjConfig::BountyEnable, "Bounty Hunts");
-        else if (key == "dungeon")    ok = tBool(ObjConfig::DungeonEnable, "Dungeon Objectives");
-        else if (key == "raid")       ok = tBool(ObjConfig::RaidEnable, "Raid Objectives");
-        else if (key == "daily")      ok = tBool(ObjConfig::DailyEnable, "Daily Contracts");
-        else if (key == "autogen")    ok = tBool(ObjConfig::AutoGenerateOnEnter, "AutoGenerateOnEnter");
-        else if (key == "chat")       ok = tBool(ObjConfig::AnnounceChat, "AnnounceChat");
-        else if (key == "xp")         ok = tBool(ObjConfig::RewardXPEnable, "RewardXP");
-        else if (key == "streak")     ok = tBool(ObjConfig::StreakEnable, "Streak Bonus");
-        else if (key == "zonekills")  ok = sUInt(ObjConfig::ZoneKillCount, 1u, 100u, "Zone.KillCount");
-        else if (key == "zoneelites") ok = sUInt(ObjConfig::ZoneEliteCount, 1u, 50u, "Zone.EliteCount");
-        else if (key == "bountyrad")  ok = sUInt(ObjConfig::BountyScanRadius, 50u, 500u, "Bounty.ScanRadius");
-        else if (key == "bountydmg")  ok = sUInt(ObjConfig::BountyDmgPct, 0u, 200u, "Bounty.DmgPct");
-        else if (key == "bountyred")  ok = sUInt(ObjConfig::BountyRedPct, 0u, 80u, "Bounty.RedPct");
-        else if (key == "bountyaura") ok = sUInt(ObjConfig::BountyAuraSpellId, 0u, 999999u, "Bounty.AuraSpellId");
-        else if (key == "duntrash")   ok = sUInt(ObjConfig::DungeonTrashCount, 0u, 150u, "Dungeon.TrashCount");
-        else if (key == "dunboss")    ok = sUInt(ObjConfig::DungeonBossCount, 1u, 20u, "Dungeon.BossCount");
-        else if (key == "raidboss")   ok = sUInt(ObjConfig::RaidBossCount, 1u, 20u, "Raid.BossCount");
-        else if (key == "dailycount") ok = sUInt(ObjConfig::DailyCount, 1u, 3u, "Daily.Count");
-        else if (key == "emblemid")   ok = sUInt(ObjConfig::EmblemItemId, 0u, 999999u, "Rewards.EmblemItemId");
-        else if (key == "zonegold")   ok = sUInt(ObjConfig::ZoneGold, 0u, 10000u, "Zone.Gold");
-        else if (key == "zoneemb")    ok = sUInt(ObjConfig::ZoneEmblems, 0u, 100u, "Zone.Emblems");
-        else if (key == "bountygold") ok = sUInt(ObjConfig::BountyGold, 0u, 10000u, "Bounty.Gold");
-        else if (key == "bountyemb")  ok = sUInt(ObjConfig::BountyEmblems, 0u, 100u, "Bounty.Emblems");
-        else if (key == "dungold")    ok = sUInt(ObjConfig::DungeonGold, 0u, 10000u, "Dungeon.Gold");
-        else if (key == "dunemb")     ok = sUInt(ObjConfig::DungeonEmblems, 0u, 100u, "Dungeon.Emblems");
-        else if (key == "raidgold")   ok = sUInt(ObjConfig::RaidGold, 0u, 10000u, "Raid.Gold");
-        else if (key == "raidemb")    ok = sUInt(ObjConfig::RaidEmblems, 0u, 100u, "Raid.Emblems");
-        else if (key == "dailygold")  ok = sUInt(ObjConfig::DailyGold, 0u, 10000u, "Daily.Gold");
-        else if (key == "dailyemb")   ok = sUInt(ObjConfig::DailyEmblems, 0u, 100u, "Daily.Emblems");
-        else if (key == "streakpct")  ok = sUInt(ObjConfig::StreakBonusPct, 0u, 100u, "Streak.BonusPct");
-        else if (key == "streakmax")  ok = sUInt(ObjConfig::StreakMax, 1u, 20u, "Streak.Max");
+        if (key == "zone")                   ok = tBool(ObjConfig::ZoneEnable, "Zone Objectives");
+        else if (key == "bounty")            ok = tBool(ObjConfig::BountyEnable, "Bounty Hunts");
+        else if (key == "bountyaffix")       ok = tBool(ObjConfig::BountyAffixesEnable, "Bounty Affixes");
+        else if (key == "tempsummon")
+        {
+            bool cur = (ObjConfig::BountySpawnMode == 1);
+            bool nxt = cur;
+            if (!parseBool(cur, nxt)) { handler->PSendSysMessage("Expected on/off/toggle."); return false; }
+            ObjConfig::BountySpawnMode = nxt ? 1u : 0u;
+            msg = std::string("Bounty.SpawnMode is now ") + (nxt ? "TempSummon Nemesis" : "Promote Existing Mob");
+            ok = true;
+        }
+        else if (key == "neutral")           ok = tBool(ObjConfig::BountyNeutralUntilAttacked, "Bounty.NeutralUntilAttacked");
+        else if (key == "escorts")           ok = tBool(ObjConfig::BountyEscortsEnable, "Bounty.Escorts");
+        else if (key == "ininstances")       ok = tBool(ObjConfig::BountyAllowInInstances, "Bounty.AllowInInstances");
+        else if (key == "dungeon")           ok = tBool(ObjConfig::DungeonEnable, "Dungeon Objectives");
+        else if (key == "raid")              ok = tBool(ObjConfig::RaidEnable, "Raid Objectives");
+        else if (key == "daily")             ok = tBool(ObjConfig::DailyEnable, "Daily Contracts");
+        else if (key == "autogen")           ok = tBool(ObjConfig::AutoGenerateOnEnter, "AutoGenerateOnEnter");
+        else if (key == "chat")              ok = tBool(ObjConfig::AnnounceChat, "AnnounceChat");
+        else if (key == "xp")                ok = tBool(ObjConfig::RewardXPEnable, "RewardXP");
+        else if (key == "streak")            ok = tBool(ObjConfig::StreakEnable, "Streak Bonus");
+        else if (key == "zonekills")         ok = sUInt(ObjConfig::ZoneKillCount, 1u, 100u, "Zone.KillCount");
+        else if (key == "zoneelites")        ok = sUInt(ObjConfig::ZoneEliteCount, 1u, 50u, "Zone.EliteCount");
+        else if (key == "bountyrad")         ok = sUInt(ObjConfig::BountyScanRadius, 50u, 500u, "Bounty.ScanRadius");
+        else if (key == "maxhitpct")         ok = sUInt(ObjConfig::BountyMaxHitPctHP, 0u, 100u, "Bounty.MaxHitPctHP");
+        else if (key == "bountyaffixcount")  ok = sUInt(ObjConfig::BountyAffixesCount, 0u, 2u, "Bounty.Affixes.Count");
+        else if (key == "autospawnsec")      ok = sUInt(ObjConfig::BountyAutoSpawnIntervalSec, 0u, 86400u, "Bounty.AutoSpawn.IntervalSec");
+        else if (key == "autospawnchance")   ok = sUInt(ObjConfig::BountyAutoSpawnChancePct, 1u, 100u, "Bounty.AutoSpawn.ChancePct");
+        else if (key == "t1weight")          ok = sUInt(ObjConfig::TierWeight[1], 0u, 1000u, "Tier1.Weight");
+        else if (key == "t2weight")          ok = sUInt(ObjConfig::TierWeight[2], 0u, 1000u, "Tier2.Weight");
+        else if (key == "t3weight")          ok = sUInt(ObjConfig::TierWeight[3], 0u, 1000u, "Tier3.Weight");
+        else if (key == "t1dur")             ok = sUInt(ObjConfig::TierDurationSec[1], 0u, 7200u, "Tier1.DurationSec");
+        else if (key == "t2dur")             ok = sUInt(ObjConfig::TierDurationSec[2], 0u, 7200u, "Tier2.DurationSec");
+        else if (key == "t3dur")             ok = sUInt(ObjConfig::TierDurationSec[3], 0u, 7200u, "Tier3.DurationSec");
+        else if (key == "t1rank")            ok = sUInt(ObjConfig::TierRank[1], 0u, 4u, "Tier1.Rank");
+        else if (key == "t2rank")            ok = sUInt(ObjConfig::TierRank[2], 0u, 4u, "Tier2.Rank");
+        else if (key == "t3rank")            ok = sUInt(ObjConfig::TierRank[3], 0u, 4u, "Tier3.Rank");
+        else if (key == "t1escrank")         ok = sUInt(ObjConfig::TierEscortRank[1], 0u, 4u, "Tier1.EscortRank");
+        else if (key == "t2escrank")         ok = sUInt(ObjConfig::TierEscortRank[2], 0u, 4u, "Tier2.EscortRank");
+        else if (key == "t3escrank")         ok = sUInt(ObjConfig::TierEscortRank[3], 0u, 4u, "Tier3.EscortRank");
+        else if (key == "duntrash")          ok = sUInt(ObjConfig::DungeonTrashCount, 0u, 150u, "Dungeon.TrashCount");
+        else if (key == "dunboss")           ok = sUInt(ObjConfig::DungeonBossCount, 1u, 20u, "Dungeon.BossCount");
+        else if (key == "raidboss")          ok = sUInt(ObjConfig::RaidBossCount, 1u, 20u, "Raid.BossCount");
+        else if (key == "dailycount")        ok = sUInt(ObjConfig::DailyCount, 1u, 3u, "Daily.Count");
+        else if (key == "emblemid")          ok = sUInt(ObjConfig::EmblemItemId, 0u, 999999u, "Rewards.EmblemItemId");
+        else if (key == "zonegold")          ok = sUInt(ObjConfig::ZoneGold, 0u, 10000u, "Zone.Gold");
+        else if (key == "zoneemb")           ok = sUInt(ObjConfig::ZoneEmblems, 0u, 100u, "Zone.Emblems");
+        else if (key == "t1gold")            ok = sUInt(ObjConfig::TierGold[1], 0u, 10000u, "Bounty.Tier1.Gold");
+        else if (key == "t1emb")             ok = sUInt(ObjConfig::TierEmblems[1], 0u, 100u, "Bounty.Tier1.Emblems");
+        else if (key == "t2gold")            ok = sUInt(ObjConfig::TierGold[2], 0u, 10000u, "Bounty.Tier2.Gold");
+        else if (key == "t2emb")             ok = sUInt(ObjConfig::TierEmblems[2], 0u, 100u, "Bounty.Tier2.Emblems");
+        else if (key == "t3gold")            ok = sUInt(ObjConfig::TierGold[3], 0u, 10000u, "Bounty.Tier3.Gold");
+        else if (key == "t3emb")             ok = sUInt(ObjConfig::TierEmblems[3], 0u, 100u, "Bounty.Tier3.Emblems");
+        else if (key == "dungold")           ok = sUInt(ObjConfig::DungeonGold, 0u, 10000u, "Dungeon.Gold");
+        else if (key == "dunemb")            ok = sUInt(ObjConfig::DungeonEmblems, 0u, 100u, "Dungeon.Emblems");
+        else if (key == "raidgold")          ok = sUInt(ObjConfig::RaidGold, 0u, 10000u, "Raid.Gold");
+        else if (key == "raidemb")           ok = sUInt(ObjConfig::RaidEmblems, 0u, 100u, "Raid.Emblems");
+        else if (key == "dailygold")         ok = sUInt(ObjConfig::DailyGold, 0u, 10000u, "Daily.Gold");
+        else if (key == "dailyemb")          ok = sUInt(ObjConfig::DailyEmblems, 0u, 100u, "Daily.Emblems");
+        else if (key == "bountyaffixpct")    ok = sUInt(ObjConfig::BountyAffixRewardBonusPct, 0u, 200u, "Bounty.Affixes.RewardBonusPct");
+        else if (key == "bountyaffixemb")    ok = sUInt(ObjConfig::BountyAffixBonusEmblems, 0u, 20u, "Bounty.Affixes.BonusEmblems");
+        else if (key == "streakpct")         ok = sUInt(ObjConfig::StreakBonusPct, 0u, 100u, "Streak.BonusPct");
+        else if (key == "streakmax")         ok = sUInt(ObjConfig::StreakMax, 1u, 20u, "Streak.Max");
         else
         {
             handler->PSendSysMessage("Unknown setting '{}'. Run '.gsobj set' to list all keys.", key);

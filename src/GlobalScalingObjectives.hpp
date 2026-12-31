@@ -21,6 +21,7 @@ public:
     Global_Scaling_Objectives_WorldScript() : WorldScript("Global_Scaling_Objectives_WorldScript") { }
 
     void OnAfterConfigLoad(bool reload) override;
+    void OnStartup() override;
 };
 
 class Global_Scaling_Objectives_CreatureScript : public AllCreatureScript
@@ -36,7 +37,9 @@ class Global_Scaling_Objectives_UnitScript : public UnitScript
 public:
     Global_Scaling_Objectives_UnitScript() : UnitScript("Global_Scaling_Objectives_UnitScript") { }
 
+    void OnUnitEnterCombat(Unit* unit, Unit* victim) override;
     void OnUnitDeath(Unit* unit, Unit* killer) override;
+    void OnDamage(Unit* attacker, Unit* victim, uint32& damage) override;
     void ModifyMeleeDamage(Unit* target, Unit* attacker, uint32& damage) override;
     void ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const* spellInfo) override;
     void ModifyPeriodicDamageAurasTick(Unit* target, Unit* attacker, uint32& damage, SpellInfo const* spellInfo) override;
@@ -64,7 +67,9 @@ public:
     static bool HandleStatusCommand(ChatHandler* handler);
     static bool HandleSyncCommand(ChatHandler* handler);
     static bool HandleToggleCommand(ChatHandler* handler);
-    static bool HandleBountyCommand(ChatHandler* handler, Optional<std::string> actionArg);
+    static bool HandleReloadCommand(ChatHandler* handler);
+    static bool HandleExportCommand(ChatHandler* handler, Optional<std::string> forceArg);
+    static bool HandleBountyCommand(ChatHandler* handler, Optional<std::string> actionArg, Optional<std::string> extraArg);
     static bool HandleRerollCommand(ChatHandler* handler, Optional<std::string> scopeArg);
     static bool HandleResetStreakCommand(ChatHandler* handler);
     static bool HandleSetCommand(ChatHandler* handler, Optional<std::string> keyArg, Optional<std::string> valArg);
