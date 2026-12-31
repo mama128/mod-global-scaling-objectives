@@ -4593,30 +4593,40 @@ void Global_Scaling_Objectives_UnitScript::OnUnitEnterCombat(Unit* unit, Unit* v
     }
 }
 
+static void ApplyBountyMaxHitCapUInt(Unit const* attacker, Unit const* victim, uint32& damage)
+{
+    if (!attacker || !victim || attacker == victim || damage == 0u)
+        return;
+
+    if (!attacker->IsCreature() || !IsPlayerOwnedOrControlled(victim) ||
+        !IsTrackedSummonedCarrier(attacker->GetGUID().GetRawValue()))
+        return;
+
+    uint32 maxHitPct = 0u;
+    {
+        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+        maxHitPct = (ObjConfig::Enable && ObjConfig::BountyEnable) ? ObjConfig::BountyMaxHitPctHP : 0u;
+    }
+
+    if (maxHitPct == 0u)
+        return;
+
+    uint32 maxAllowed = std::max<uint32>(1u, static_cast<uint32>(
+        static_cast<double>(victim->GetMaxHealth()) * (static_cast<double>(maxHitPct) / 100.0)));
+    if (damage > maxAllowed)
+        damage = maxAllowed;
+}
+
 void Global_Scaling_Objectives_UnitScript::OnDamage(Unit* attacker, Unit* victim, uint32& damage)
 {
     if (!victim || damage == 0 || s_syncingSharedHp)
         return;
 
-    // Anti-one-shot safety ceiling on spawned bounties/escorts (runs AFTER all scaling hooks)
-    if (attacker && attacker != victim && attacker->IsCreature() && IsPlayerOwnedOrControlled(victim) &&
-        IsTrackedSummonedCarrier(attacker->GetGUID().GetRawValue()))
-    {
-        uint32 maxHitPct = 35u;
-        {
-            std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
-            maxHitPct = (ObjConfig::Enable && ObjConfig::BountyEnable) ? ObjConfig::BountyMaxHitPctHP : 0u;
-        }
-        if (maxHitPct > 0u)
-        {
-            uint32 maxAllowed = std::max<uint32>(1u, static_cast<uint32>(
-                static_cast<double>(victim->GetMaxHealth()) * (static_cast<double>(maxHitPct) / 100.0)));
-            if (damage > maxAllowed)
-                damage = maxAllowed;
-        }
-    }
+    // Final post-scaling safety ceiling on spawned bounties/escorts
+    ApplyBountyMaxHitCapUInt(attacker, victim, damage);
 
     Creature* cVic = victim->ToCreature();
+
     if (!cVic || !cVic->IsInWorld() || !cVic->IsAlive())
         return;
 
@@ -5147,6 +5157,7 @@ void Global_Scaling_Objectives_UnitScript::ModifyMeleeDamage(Unit* target, Unit*
             }
         }
     }
+	ApplyBountyMaxHitCapUInt(attacker, target, damage);
 }
 
 void Global_Scaling_Objectives_UnitScript::ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const* /*spellInfo*/)
@@ -5178,7 +5189,7 @@ void Global_Scaling_Objectives_UnitScript::ModifySpellDamageTaken(Unit* target, 
             if (cSize > 1u)
                 mult *= std::max(0.40, 1.0 / std::pow(static_cast<double>(cSize), 0.35));
             if (std::abs(mult - 1.0) > 0.001)
-                damage = std::max<int32>(1, static_cast<int32>(static_cast<double>(damage) * mult));
+                damage = static_cast<int32>(std::clamp(static_cast<double>(damage) * mult, 1.0, 2100000000.0));
         }
     }
     if (Creature const* cVic = target->ToCreature())
@@ -5191,9 +5202,13 @@ void Global_Scaling_Objectives_UnitScript::ModifySpellDamageTaken(Unit* target, 
             if (afxOn && (afxMask & ObjConfig::BAFX_THORNGUARD) != 0) mult *= 0.90;
             if (afxOn && shroud) mult *= 0.65;
             if (std::abs(mult - 1.0) > 0.001)
-                damage = std::max<int32>(1, static_cast<int32>(static_cast<double>(damage) * mult));
+                damage = static_cast<int32>(std::clamp(static_cast<double>(damage) * mult, 1.0, 2100000000.0));
         }
     }
+
+    uint32 dmgU = static_cast<uint32>(damage);
+    ApplyBountyMaxHitCapUInt(attacker, target, dmgU);
+    damage = static_cast<int32>(dmgU);
 }
 
 void Global_Scaling_Objectives_UnitScript::ModifyPeriodicDamageAurasTick(Unit* target, Unit* attacker, uint32& damage, SpellInfo const* /*spellInfo*/)
@@ -5217,10 +5232,16 @@ void Global_Scaling_Objectives_UnitScript::ModifyPeriodicDamageAurasTick(Unit* t
 
     if (Creature const* cAtt = attacker->ToCreature())
     {
-        uint8 tier = 1, afxMask = 0;
+        uint8 tier = 1, afxMask = 0, cSize = 1;
         bool shroud = false;
-        if (TryGetActiveBountyInfo(cAtt, tier, afxMask, shroud) && tDmg[tier] > 0)
-            damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * (1.0 + static_cast<double>(tDmg[tier]) / 100.0)));
+        if (TryGetActiveBountyInfo(cAtt, tier, afxMask, shroud, &cSize))
+        {
+            double mult = 1.0 + static_cast<double>(tDmg[tier]) / 100.0;
+            if (cSize > 1u)
+                mult *= std::max(0.40, 1.0 / std::pow(static_cast<double>(cSize), 0.35));
+            if (std::abs(mult - 1.0) > 0.001)
+                damage = static_cast<uint32>(std::clamp(static_cast<double>(damage) * mult, 1.0, 2100000000.0));
+        }
     }
 
     if (Creature const* cVic = target->ToCreature())
@@ -5233,9 +5254,11 @@ void Global_Scaling_Objectives_UnitScript::ModifyPeriodicDamageAurasTick(Unit* t
             if (afxOn && (afxMask & ObjConfig::BAFX_THORNGUARD) != 0) mult *= 0.90;
             if (afxOn && shroud) mult *= 0.65;
             if (std::abs(mult - 1.0) > 0.001)
-                damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * mult));
+                damage = static_cast<uint32>(std::clamp(static_cast<double>(damage) * mult, 1.0, 2100000000.0));
         }
     }
+
+    ApplyBountyMaxHitCapUInt(attacker, target, damage);
 }
 
 //==================================================================================================
