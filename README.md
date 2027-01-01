@@ -298,12 +298,7 @@ GlobalScalingObjectives.Streak.Max           = 5
 
 ## Compatibility & License
 
-- **Core:** AzerothCore WotLK 3.3.5a (build `12340`)
-- **Footprint:** 100% RAM-only — zero core patches, zero SQL writes, zero client DBC/MPQ edits (leased RAM carrier shells restore cleanly on despawn/unload)
-- **Client Addon:** Optional `GlobalScalingObjectivesUI` (`CHAT_MSG_ADDON`, prefix `GSO`, zero packets sent to Playerbots); 100% functional server-side without the addon
-- **Companion:** [`mod-global-scaling`](https://github.com/mama128/mod-global-scaling) (optional, zero hard C++ dependency — combat buffs avoid `MaxHealth` conflicts and `MaxHitPctHP` runs post-scaling)
-- **Compatible Modules & Playstyles:**
-  - Full ecosystem synergy: [`mod-global-scaling-loot`](https://github.com/mama128/mod-global-scaling-loot), [`mod-epic-bosses`](https://github.com/mama128/mod-epic-bosses), and [`mod-class-balancing`](https://github.com/mama128/mod-class-balancing)
-  - `mod-playerbots` (portable SFINAE `IsHeadless()` / `IsBot()` filtering + shared group kill credit), solo play, and group/raid play
-- **License:** [GNU AGPL v3](https://www.gnu.org/licenses/agpl-3.0.en.html)
-
+- **Core:** AzerothCore WotLK 3.3.5a
+- **Companion:** [`mod-global-scaling`](https://github.com/mama128/mod-global-scaling) (optional, zero hard C++ dependency)
+- **Compatible with:** `mod-playerbots`, `mod-global-scaling-loot`, `mod-epic-bosses`, `mod-class-balancing`, solo play, and group/raid play
+- **License:** GNU AGPL v3

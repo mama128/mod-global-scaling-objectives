@@ -829,6 +829,7 @@ namespace ObjConfig
     uint32 BountyAuraSpellId = 46231;
     uint32 BountyMaxHitPctHP = 35;         // Anti-OS cap per single hit/spell on players (% of target MaxHP, 0 = off)
     uint32 BountyCouncilSpellPacingMs = 2800; // Minimum ms between offensive council casts (0 = off)
+    bool BountyBossDispelImmune = false;   // Optional: make Rank >= 3 bosses immune to all offensive dispels
 
     // Auto-Spawn World Events (0 = manual / on-demand only)
     uint32 BountyAutoSpawnIntervalSec = 0;
@@ -3448,6 +3449,15 @@ static void ApplyBossCCImmunity(Creature* boss)
         boss->ApplySpellImmune(0, IMMUNITY_MECHANIC, m, true);
 
     boss->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_KNOCK_BACK, true);
+    boss->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_STEAL_BENEFICIAL_BUFF, true);
+
+    bool dispelImmune = false;
+    {
+        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+        dispelImmune = ObjConfig::BountyBossDispelImmune;
+    }
+    if (dispelImmune)
+        boss->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_DISPEL, true);
 }
 
 static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 requestedTier, std::string const& requestedPreset)
@@ -4452,6 +4462,7 @@ void Global_Scaling_Objectives_WorldScript::OnAfterConfigLoad(bool reload)
         ObjConfig::BountyAutoSpawnChancePct   = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.AutoSpawn.ChancePct", 35u), 1u, 100u);
         ObjConfig::BountyLogPoolExhausted     = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.LogPoolExhausted", true);
         ObjConfig::BountyCouncilSpellPacingMs = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.CouncilSpellPacingMs", 2800u), 0u, 15000u);
+        ObjConfig::BountyBossDispelImmune     = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.BossDispelImmune", false);
 
         ObjConfig::TierWeight[1]              = std::min<uint32>(1000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier1.Weight", 55u));
         ObjConfig::TierWeight[2]              = std::min<uint32>(1000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier2.Weight", 30u));
@@ -5703,7 +5714,7 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
     if (!keyArg)
     {
         handler->PSendSysMessage("Usage: .gsobj set <key> [value]");
-        handler->PSendSysMessage("Toggles: zone, bounty, bountyaffix, tempsummon, neutral, escorts, ininstances, dungeon, raid, daily, autogen, chat, xp, streak");
+        handler->PSendSysMessage("Toggles: zone, bounty, bountyaffix, tempsummon, neutral, escorts, ininstances, bossdispelimmune, dungeon, raid, daily, autogen, chat, xp, streak");
         handler->PSendSysMessage("Bounty/Tiers: bountyrad, maxhitpct, councilpacing, bountyaffixcount, autospawnsec, autospawnchance, t1weight..t3weight, t1dur..t3dur, t1rank..t3rank, t1escrank..t3escrank");
         handler->PSendSysMessage("Goals/Rewards: zonekills, zoneelites, duntrash, dunboss, raidboss, dailycount, emblemid, zonegold, zoneemb, t1gold, t1emb, t2gold, t2emb, t3gold, t3emb, dungold, dunemb, raidgold, raidemb, dailygold, dailyemb, bountyaffixpct, bountyaffixemb, streakpct, streakmax");
         return true;
@@ -5771,6 +5782,7 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
         else if (key == "neutral")           ok = tBool(ObjConfig::BountyNeutralUntilAttacked, "Bounty.NeutralUntilAttacked");
         else if (key == "escorts")           ok = tBool(ObjConfig::BountyEscortsEnable, "Bounty.Escorts");
         else if (key == "ininstances")       ok = tBool(ObjConfig::BountyAllowInInstances, "Bounty.AllowInInstances");
+        else if (key == "bossdispelimmune")  ok = tBool(ObjConfig::BountyBossDispelImmune, "Bounty.BossDispelImmune");
         else if (key == "dungeon")           ok = tBool(ObjConfig::DungeonEnable, "Dungeon Objectives");
         else if (key == "raid")              ok = tBool(ObjConfig::RaidEnable, "Raid Objectives");
         else if (key == "daily")             ok = tBool(ObjConfig::DailyEnable, "Daily Contracts");

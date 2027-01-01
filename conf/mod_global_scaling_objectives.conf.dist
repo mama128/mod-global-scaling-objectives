@@ -3,7 +3,7 @@
 # ==============================================================================
 # MOD-GLOBAL-SCALING-OBJECTIVES v2.1.1 (AzerothCore 3.3.5a)
 # Dynamic Overworld Zone Objectives, 3-Tier TempSummon Nemesis Bounties with
-# BlankAI, Multi-Boss Councils (2-5 linked bosses with optional SharedHealth),
+# BlankAI, Multi-Boss Councils (2-10 linked bosses with optional SharedHealth),
 # double-ring themed Escorts, countdown timers (in-combat grace), community .ini
 # preset folders, Dungeon/Raid Objectives, Daily Contracts & Streak Rewards.
 # 100% RAM-only, ZERO SQL, ZERO MPQ, Playerbot-safe, hot-reloadable.
@@ -78,6 +78,10 @@ GlobalScalingObjectives.Bounty.LogPoolExhausted = 1
 
 # Minimum delay (ms) between offensive spells cast by different bosses in a Council (0 = disabled, default 2800)
 GlobalScalingObjectives.Bounty.CouncilSpellPacingMs = 2800
+
+# Make Rank >= 3 (Skull) bosses immune to all offensive dispels (Purge, Dispel Magic, Tranq Shot)
+# 0 = dispellable (default, recommended), 1 = immune. Mage Spellsteal is always blocked on Rank >= 3 bosses.
+GlobalScalingObjectives.Bounty.BossDispelImmune = 0
 
 # Optional automatic World Event spawning in hostile zones (0 = manual / on-demand only)
 GlobalScalingObjectives.Bounty.AutoSpawn.IntervalSec = 300
