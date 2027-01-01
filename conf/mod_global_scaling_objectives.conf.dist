@@ -1,7 +1,7 @@
 [worldserver]
 [GlobalScalingObjectives]
 # ==============================================================================
-# MOD-GLOBAL-SCALING-OBJECTIVES v2.1.0 (AzerothCore 3.3.5a)
+# MOD-GLOBAL-SCALING-OBJECTIVES v2.1.1 (AzerothCore 3.3.5a)
 # Dynamic Overworld Zone Objectives, 3-Tier TempSummon Nemesis Bounties with
 # BlankAI, Multi-Boss Councils (2-5 linked bosses with optional SharedHealth),
 # double-ring themed Escorts, countdown timers (in-combat grace), community .ini
@@ -73,8 +73,14 @@ GlobalScalingObjectives.Bounty.AuraSpellId = 46231
 # Runs AFTER all scaling hooks (including mod-global-scaling). Set 0 to disable.
 GlobalScalingObjectives.Bounty.MaxHitPctHP = 35
 
+# Log console errors when the RAM TempSummon carrier pool is exhausted (1 = show, 0 = hide)
+GlobalScalingObjectives.Bounty.LogPoolExhausted = 1
+
+# Minimum delay (ms) between offensive spells cast by different bosses in a Council (0 = disabled, default 2800)
+GlobalScalingObjectives.Bounty.CouncilSpellPacingMs = 2800
+
 # Optional automatic World Event spawning in hostile zones (0 = manual / on-demand only)
-GlobalScalingObjectives.Bounty.AutoSpawn.IntervalSec = 0
+GlobalScalingObjectives.Bounty.AutoSpawn.IntervalSec = 300
 GlobalScalingObjectives.Bounty.AutoSpawn.ChancePct = 35
 
 # --- 3 Bounty Difficulty Tiers (1=Lieutenant Solo, 2=Champion Group, 3=Nemesis Guild/World) ---
@@ -123,7 +129,7 @@ GlobalScalingObjectives.Bounty.Tier3.RedPct = 45
 #   thornguard  - Thorns (467): extra -10% dmg taken + 15% melee thorns reflect
 #   stormcaller - Charged Glow (23511): Chain Lightning up to 3 players (35 yd)
 #   shadowveil  - Shadowform (16567): 3.5s Shadow Shroud (-35% dmg taken) + Shadow lash
-#   venomous    - Toxic Aura (33902): melee Venom (-12% dmg dealt 4s) + 15 yd Toxic splash
+#   venomous    - Toxic Aura (22577): melee Venom (-12% dmg dealt 4s) + 15 yd Toxic splash
 GlobalScalingObjectives.Bounty.Affixes.Enable = 1
 GlobalScalingObjectives.Bounty.Affixes.Count = 1
 GlobalScalingObjectives.Bounty.Affixes.Pool = "all"

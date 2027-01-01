@@ -4,7 +4,7 @@
 
 **Standalone dynamic objectives companion module for [`mod-global-scaling`](https://github.com/mama128/mod-global-scaling) (AzerothCore 3.3.5a).**
 
-`mod-global-scaling-objectives` brings a dynamic, World-Quest-inspired progression loop to Azeroth, Outland, Northrend, Dungeons, and Raids. It automatically generates **Overworld Zone Objectives** (Skirmishes & Elite Purges), **3-Tier Wanted Bounty Hunts** (TempSummon Nemesis carriers with `BountyBlankAI`, **2–10 Boss Grand Councils** with optional `SharedHealth`, **Massive Army Battles** with concentric infantry rings, countdown timers with in-combat grace, 6 champion affixes, and **260+ hot-reloadable `.ini` presets**), **Dungeon & Raid Instance Objectives**, **Daily Contracts**, and **Level-Aware Session Streak Rewards** (level-scaled Gold, `QuestXP.dbc` leveling XP, and level-gated Emblems/Tokens) — **100% in server RAM, with zero SQL modifications and zero client MPQ patches**.
+`mod-global-scaling-objectives` brings a dynamic, World-Quest-inspired progression loop to Azeroth, Outland, Northrend, Dungeons, and Raids. It automatically generates **Overworld Zone Objectives** (Skirmishes & Elite Purges), **3-Tier Wanted Bounty Hunts** (TempSummon Nemesis carriers with `BountyBlankAI`, **2–10 Boss Grand Councils** with optional `SharedHealth`, **Boss CC Immunity (`Rank >= 3`)**, **Council Spell Pacing**, **Massive Army Battles** with concentric infantry rings, countdown timers with in-combat grace, 6 champion affixes, and **300+ hot-reloadable `.ini` presets**), **Dungeon & Raid Instance Objectives**, **Daily Contracts**, and **Level-Aware Session Streak Rewards** (level-scaled Gold, `QuestXP.dbc` leveling XP, and level-gated Emblems/Tokens) — **100% in server RAM, with zero SQL modifications and zero client MPQ patches**.
 
 It also ships with an **optional (but strongly recommended) lightweight Lua client addon (`addons/GlobalScalingObjectivesUI/`)** that syncs in real time via `CHAT_MSG_ADDON` (prefix `GSO`, **zero packets sent to Playerbots**) to provide a movable **Floating Objectives Tracker HUD** with live Bounty compass radar, a **5-tab Control Panel (`/gsobj`)** with **live RAM-only Config & Rewards tuning** (no `.conf` editing required), `.ini` pack export/reload actions, completion celebration toasts, multi-GUID Wanted Bounty & Council creature tooltip highlights, session statistics, and a native **Interface → AddOns** options panel.
 
@@ -25,9 +25,9 @@ It also ships with an **optional (but strongly recommended) lightweight Lua clie
 ## 🛡️ Non-Intrusive & Safe In-Memory Architecture
 
 - **Zero Database, DBC, or MPQ Modifications:** Nothing is written to or altered in your `acore_world` or `acore_characters` databases, and no client `.dbc` / MPQ patch is required. Active objectives, leased RAM carrier shells, bounty empowerment, daily contract progress, and session streaks live cleanly in server RAM, while earned Gold, XP, Emblems, and per-GUID bonus loot are awarded via AzerothCore's native APIs and saved normally.
-- **100% Compatible with `mod-global-scaling` & `mod-epic-bosses`:** Wanted Bounty targets receive configurable damage dealt (`+DmgPct%`) and damage taken reduction (`-RedPct%`) via combat hooks rather than altering `MaxHealth`, and an anti-one-shot ceiling (`Bounty.MaxHitPctHP = 35`) protects players from scaling spikes.
-- **Playerbot-Safe (`mod-playerbots`):** Kill credit automatically resolves through pets and grouped Playerbots (within 100 yd) so human players never lose progress when a bot lands the killing blow. Meanwhile, objective generation, radar loops, and `CHAT_MSG_ADDON` sync strictly target human players (**zero packets sent to Playerbots**).
-- **Live Hot-Reloading & Instant Reversibility:** Tune every toggle, goal count, reward amount, Emblem ItemID, and Streak bonus live in RAM via `/gsobj` or `.gsobj set`, reload/export `.ini` bounty packs with `.gsobj reload` / `.gsobj export`, or run `.reload config` (or click **Restore `.conf`**) to revert immediately.
+- **100% Compatible with `mod-global-scaling` & `mod-epic-bosses`:** Wanted Bounty targets receive configurable damage dealt (`+DmgPct%`) and damage taken reduction (`-RedPct%`) via combat hooks rather than altering `MaxHealth`, and an anti-one-shot ceiling (`Bounty.MaxHitPctHP = 35`) paired with `Bounty.CouncilSpellPacingMs = 2800` protects players from scaling spikes and simultaneous multi-boss AoE overlaps without dulling encounter tension.
+- **Playerbot-Safe (`mod-playerbots`):** Uses a portable SFINAE session guard (`IsHeadless()` / `IsBot()` + address filtering) so hundreds of background Playerbots never trigger `AutoSpawn` or exhaust the RAM carrier pool, while human players still receive full kill credit when pets or grouped Playerbots land the killing blow within 100 yd (**zero `CHAT_MSG_ADDON` packets sent to Playerbots**).
+- **Live Hot-Reloading & Instant Reversibility:** Tune every toggle, goal count, reward amount, Emblem ItemID, council pacing window, and Streak bonus live in RAM via `/gsobj` or `.gsobj set`, reload/export `.ini` bounty packs with `.gsobj reload` / `.gsobj export`, or run `.reload config` (or click **Restore `.conf`**) to revert immediately.
 
 ---
 
@@ -51,13 +51,14 @@ Automatically generates a local combat objective whenever you enter (or score a 
 <summary><strong>2. 3-Tier Wanted Bounty Hunts, 10-Boss Councils, Army Battles & Community <code>.ini</code> Packs (<code>GlobalScalingObjectives.Bounty.*</code>)</strong></summary>
 
 Track down or summon **3-Tier Wanted Bounties** (**T1 Lieutenant**, **T2 Champion**, **T3 Nemesis**) with live compass tracking and hot-reloadable `.ini` presets:
-- **TempSummon Nemesis Carriers (`SpawnMode = 1`, Default):** Leases clean unused `rank = 0` `CreatureTemplate` shells at startup (pool of 200 shells), applies RAM-only name/title/type/rank/stats/model/weapon overrides with `BountyBlankAI`, and restores native templates cleanly on despawn, logout, or grid unload (no silent fallback to `Mode 0`).
+- **TempSummon Nemesis Carriers (`SpawnMode = 1`, Default):** Leases clean unused `rank = 0` `CreatureTemplate` shells at startup (pool of 200 shells), applies RAM-only name/title/type/rank/stats/model/weapon overrides with `BountyBlankAI`, and restores native templates cleanly on despawn, logout, or grid unload (no silent fallback to `Mode 0`; optional pool exhaustion debug logging via `Bounty.LogPoolExhausted`).
+- **Boss CC Immunity (`Rank >= 3`) & Tactical Targets:** Skull Bosses (`Rank = 3`) are automatically immune to all crowd-control mechanics and knockbacks on their spawned instance, while Escorts (`Rank 0–1`) and Champion/Lieutenant partners (`Rank 1–2`) remain CC- and interrupt-eligible for tactical control.
 - **Neutral-Until-Attacked & Full Squad Rally:** Spawns start neutral (`NeutralUntilAttacked = 1`, forced neutral inside instances) so leveling players are safe until engaging. Pulling any boss, lieutenant, or escort rallies the entire force alongside optional weather, camera shakes, aggro sounds, and 50% HP morphs.
-- **Multi-Boss Grand Councils & Shared Health (2–10 Bosses):** Link twin bosses, trios, or full **10-boss Grand Councils** (surpassing ToC 25 Faction Champions) in `.ini` packs using `Partner` and `SharedHealth = 1` (synchronized HP% pool + simultaneous death) or `SharedHealth = 0` (auto-softened independent HP/damage with live radar handoff).
+- **Multi-Boss Grand Councils, Shared Health & Spell Pacing (2–10 Bosses):** Link twin bosses, trios, or full **10-boss Grand Councils** (surpassing ToC 25 Faction Champions) in `.ini` packs using `Partner` and `SharedHealth = 1` (synchronized HP% pool + simultaneous death) or `SharedHealth = 0` (auto-softened independent HP/damage with live radar handoff). `Bounty.CouncilSpellPacingMs` (default `2800` ms) staggers initial casts and paces offensive AoEs across council members so hard-hitting spells stay lethal without stacking 3+ instant-wipe AoEs in the same millisecond.
 - **Massive Army Battles & Concentric Formations:** Deploy up to **25 infantry per escort pack** in clean **concentric battalion rings** (`6 -> 12 -> 18 -> 24...`) around a General and Lieutenants, with per-preset `EscortRank`, `EscortHealthMult`, and `EscortDamageMult` so 30–40+ cannon-fodder soldiers fall cleanly to AoE.
 - **Clean Ground Spawning, Wild-Mob Immunity & Anti-OS Cap:** Flying mounts snap spawns cleanly to terrain (`300 yd` downward lookup), Tier 3 Nemesis bosses prioritize same-zone Level 80 camps, wild NPCs ignore spawned bounties/escorts (`UNIT_FLAG_IMMUNE_TO_NPC`), and `Bounty.MaxHitPctHP` (default `35%` MaxHP/hit) prevents scaling spikes from one-shotting players.
-- **6 Champion Affixes & Timers:** Rolls *Flamebound*, *Frostborn*, *Thornguard* (`467`), *Stormcaller*, *Shadowveil*, and *Venomous* with per-tier expiration timers, **in-combat grace**, and optional periodic World Event auto-spawning (`AutoSpawn.IntervalSec`).
-- **260+ Ready-to-Play `.ini` Presets (`BountiesDir`):** Auto-exports built-in starter packs and `README_CUSTOM_BOUNTIES.ini` under `vanilla/`, `tbc/`, `wotlk/`, and `community/`. Merge the repository's `objectives/bounties/community/` folder to unlock over **250 additional presets** (Vanilla/TBC/WotLK icons, future expansion villains, corrupted heroes, 19 massive armies, 15 grand councils, shared-health twins, historical/mythology/RPG tributes, and meme packs) and run `.gsobj reload` without restarting.
+- **6 Champion Affixes & Timers:** Rolls *Flamebound* (`46231`), *Frostborn* (`12544`), *Thornguard* (`467`), *Stormcaller* (`23511`), *Shadowveil* (`16567`), and *Venomous* (`22577`) with per-tier expiration timers, **in-combat grace**, and optional periodic World Event auto-spawning (`AutoSpawn.IntervalSec`).
+- **300+ Ready-to-Play `.ini` Presets (`BountiesDir`):** Auto-exports built-in starter packs and `README_CUSTOM_BOUNTIES.ini` under `vanilla/`, `tbc/`, `wotlk/`, and `community/`. Merge the repository's `objectives/bounties/community/` folder to unlock over **300 presets** (Vanilla/TBC/WotLK icons, future expansion bosses, corrupted heroes, 26+ massive armies, 15 grand councils, multi-role tactical councils, shared-health twins, historical/mythology/RPG tributes, 3v3 arena teams, and meme packs) and run `.gsobj reload` without restarting.
 
 </details>
 
@@ -97,6 +98,34 @@ Every completed objective grants customizable rewards tailored to your character
 
 ---
 
+## 🤖 Creating Custom `.ini` Bounty Packs with AI (Zero Duplicates)
+
+Because every bounty, council, and army is defined in plain `.ini` files under `configs/modules/objectives/bounties/community/` and hot-reloaded in RAM with `.gsobj reload`, you can easily create unlimited custom encounters using an AI assistant — **without ever generating duplicate section IDs or repeating existing bosses**.
+
+### 1. Export a Compact Index of Your Existing Packs (Windows PowerShell)
+Run this 1-line command in PowerShell (adjust the path to your server's `bounties` folder) to generate a lightweight `bounties_index.txt` on your Desktop containing only filenames, `[Section_ID]` headers, `Name`, `Title`, `Tier`, `Model`, `SharedHealth`, and `Partner` lines:
+
+```powershell
+Get-ChildItem "C:\Build\bin\RelWithDebInfo\configs\modules\objectives\bounties" -Filter *.ini -Recurse | ForEach-Object { "=== $($_.Name) ==="; Select-String -Path $_.FullName -Pattern '^(\[|Name\s*=|Title\s*=|Tier\s*=|Model\s*=|SharedHealth\s*=|Partner\s*=)' | ForEach-Object { $_.Line } } | Out-File "$env:USERPROFILE\Desktop\bounties_index.txt" -Encoding UTF8
+```
+
+*(Linux / macOS equivalent using `grep`:)*
+```bash
+find configs/modules/objectives/bounties -name "*.ini" -print0 | xargs -0 grep -E '^(\[|Name[[:space:]]*=|Title[[:space:]]*=|Tier[[:space:]]*=|Model[[:space:]]*=|SharedHealth[[:space:]]*=|Partner[[:space:]]*=)' > bounties_index.txt
+```
+
+### 2. Generate & Hot-Reload Your New Packs
+1. Attach `bounties_index.txt` and `community/README_CUSTOM_BOUNTIES.ini` to your AI prompt and ask for new `.ini` files with your preferred themes (e.g., tactical multi-section councils with `Rank = 3` leaders and `Rank = 2` CC-eligible champions, army battles, or solo T1/T2 patrols).
+2. Drop the generated `.ini` files into `configs/modules/objectives/bounties/community/`.
+3. Run `.gsobj reload` in-game (zero restart required), then test any encounter immediately with `.gsobj bounty <Section_ID>`.
+
+*(Tip: if you ever want to audit or batch-edit all existing `.ini` files at once, export a full merged file instead:)*
+```powershell
+Get-ChildItem "C:\Build\bin\RelWithDebInfo\configs\modules\objectives\bounties" -Filter *.ini -Recurse | ForEach-Object { "### FILE: $($_.FullName) ###"; Get-Content $_.FullName; "" } | Out-File "$env:USERPROFILE\Desktop\bounties_full.txt" -Encoding UTF8
+```
+
+---
+
 ## 🧩 Companion Client Addon (`GlobalScalingObjectivesUI`) — Optional & Recommended
 
 While `mod-global-scaling-objectives` is **100% plug-and-play server-side** and works even if players install nothing, **installing the included `GlobalScalingObjectivesUI` Lua addon (`addons/GlobalScalingObjectivesUI/`) is strongly recommended** to track objectives, follow your Bounty radar, manage `.ini` packs, and tune rewards live in-game with zero MPQ patches (`GlobalScalingObjectives.AddonSync = 1`, prefix `GSO`, zero packets sent to Playerbots):
@@ -130,7 +159,7 @@ While `mod-global-scaling-objectives` is **100% plug-and-play server-side** and 
 | `.gsobj toggle` | Administrator | Toggles `mod-global-scaling-objectives` ON or OFF live in RAM. |
 | `.gsobj reload` | Administrator | Reloads all `.ini` bounty presets recursively from `BountiesDir` and syncs connected addons. |
 | `.gsobj export [force]` | Administrator | Exports default `.ini` starter packs and `README_CUSTOM_BOUNTIES.ini` (`force` overwrites existing files). |
-| `.gsobj set <key> [value]` | Administrator | Live RAM-only tuning of configuration keys (never writes to `.conf`). Run `.gsobj set` with no arguments to list all valid keys (including `chat`, `maxhitpct`, `t1rank..t3rank`, `t1escrank..t3escrank`). |
+| `.gsobj set <key> [value]` | Administrator | Live RAM-only tuning of configuration keys (never writes to `.conf`). Run `.gsobj set` with no arguments to list all valid keys (including `chat`, `maxhitpct`, `councilpacing`, `t1rank..t3rank`, `t1escrank..t3escrank`). |
 
 ### Client Addon Commands (`/gsobj` or `/gso`)
 
@@ -203,9 +232,11 @@ GlobalScalingObjectives.Bounty.AllowInInstances     = 0
 GlobalScalingObjectives.Bounty.Tier3.WorldAnnounce  = 1
 GlobalScalingObjectives.Bounty.ScanRadius           = 250
 GlobalScalingObjectives.Bounty.AuraSpellId          = 46231
+GlobalScalingObjectives.Bounty.MaxHitPctHP          = 35
+GlobalScalingObjectives.Bounty.LogPoolExhausted     = 1
+GlobalScalingObjectives.Bounty.CouncilSpellPacingMs = 2800
 GlobalScalingObjectives.Bounty.Affixes.Enable       = 1
 GlobalScalingObjectives.Bounty.Affixes.Count        = 1
-GlobalScalingObjectives.Bounty.MaxHitPctHP          = 35
 GlobalScalingObjectives.Bounty.Tier1.Rank           = 1
 GlobalScalingObjectives.Bounty.Tier2.Rank           = 2
 GlobalScalingObjectives.Bounty.Tier3.Rank           = 3
@@ -247,7 +278,7 @@ GlobalScalingObjectives.Streak.Max           = 5
 2. Re-run **CMake** (Configure & Generate) and compile `worldserver`.
 3. Copy `conf/mod_global_scaling_objectives.conf.dist` into your server's `configs/modules/` directory and rename it to `mod_global_scaling_objectives.conf`.
 4. Start `worldserver` once so the module auto-generates the default starter `.ini` packs inside your server's `configs/modules/objectives/bounties/` folder (`vanilla/`, `tbc/`, `wotlk/`, and `community/README_CUSTOM_BOUNTIES.ini`).
-5. **Install the included Community Bounty Packs (Recommended — 250+ presets):** Copy and **merge** the `objectives/bounties/community/` folder from this repository's root into your server's `configs/modules/objectives/bounties/community/` directory (so both the auto-generated `README_CUSTOM_BOUNTIES.ini` and all included packs — Vanilla/TBC/WotLK icons, future expansion bosses, corrupted heroes, massive armies, 10-boss councils, shared-health twins, historical, mythology, RPG & meme packs — sit together), then run `.gsobj reload` in-game or in the console (no restart needed).
+5. **Install the included Community Bounty Packs (Recommended — 300+ presets):** Copy and **merge** the `objectives/bounties/community/` folder from this repository's root into your server's `configs/modules/objectives/bounties/community/` directory (so both the auto-generated `README_CUSTOM_BOUNTIES.ini` and all included packs sit together), then run `.gsobj reload` in-game or in the console (no restart needed).
 6. Customize `mod_global_scaling_objectives.conf` if desired (or tune settings live in RAM via `/gsobj` or `.gsobj set`).
 
 ### 2. Client Companion Addon Installation (Optional & Recommended)
@@ -258,11 +289,10 @@ GlobalScalingObjectives.Streak.Max           = 5
 2. Launch WoW, click **AddOns** on the character selection screen, and enable **Global Scaling Objectives UI**.
 3. Log in, click the Minimap note button (or type `/gsobj` / open **Interface → AddOns → Global Scaling Objectives**), and verify the status reads **Synced**.
 
-### Upgrading to v2.1.0
+### Upgrading to v2.1.1
 - Pull the latest C++ source (`src/GlobalScalingObjectives.hpp`, `src/GlobalScalingObjectives.cpp`) and recompile `worldserver`.
-- Replace or merge your active `configs/modules/mod_global_scaling_objectives.conf` from `conf/mod_global_scaling_objectives.conf.dist` to add the new `Bounty.MaxHitPctHP`, `Bounty.Tier1..3.Rank`, `EscortRank`, `HealthMod`, and `DamageMod` keys.
-- **Merge** the repository's `objectives/bounties/community/` folder into your server's `configs/modules/objectives/bounties/community/` directory (keeps any custom `.ini` files you created), then run `.gsobj export force` (optional, refreshes default starter packs and `README_CUSTOM_BOUNTIES.ini`) followed by `.gsobj reload`.
-- Copy the updated `addons/GlobalScalingObjectivesUI/` folder into `<WoW_3.3.5a>/Interface/AddOns/GlobalScalingObjectivesUI/`.
+- Merge `conf/mod_global_scaling_objectives.conf.dist` into your active `configs/modules/mod_global_scaling_objectives.conf` to add `Bounty.LogPoolExhausted` and `Bounty.CouncilSpellPacingMs`.
+- **Merge** the repository's `objectives/bounties/community/` folder into your server's `configs/modules/objectives/bounties/community/` directory (keeps any custom `.ini` files you created), then run `.gsobj export force` (optional, updates the starter Venomous aura from `33902` to `22577`) followed by `.gsobj reload`.
 
 ---
 

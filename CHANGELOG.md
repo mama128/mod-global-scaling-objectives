@@ -4,6 +4,30 @@ All notable changes to **`mod-global-scaling-objectives`** are documented in thi
 
 ---
 
+## [v2.1.1] - 2027-01-01 — Boss CC Immunity, Council Spell Pacing, Playerbot Pool Fix & 300+ Bounty Packs
+
+### Added
+- **Full Boss CC Immunity (`Rank >= 3` Only):**
+  - Added `ApplyBossCCImmunity()` to protect Skull Bosses (`Rank = 3`) from crowd control (`Stun`, `Fear`, `Horror`, `Polymorph`, `Freeze`, `Disoriented`, `Sleep`, `Root`, `Snare`, `Silence`, `Interrupt`, `Charm`, `Banish`, `Sap`, `Shackle`, `Turn`, `Disarm`, `Daze`, `Distract`, `Grip`, and `Knockback`) on the spawned `TempSummon` instance only (zero shared template contamination).
+  - Escorts (`Rank 0–1`) and Champion/Lieutenant partners (`Rank 1–2`) remain intentionally CC- and interrupt-eligible for tactical council play.
+- **Council Offensive Spell Pacing (`Bounty.CouncilSpellPacingMs`):**
+  - Added `GlobalScalingObjectives.Bounty.CouncilSpellPacingMs` (default `2800` ms, tunable live in RAM via `.gsobj set councilpacing <ms>`, `0` to disable).
+  - Automatically staggers initial offensive casts across council members (`CouncilSlotIndex`) and enforces a shared pacing window (`NextCouncilSpellMs`) between offensive AoE/spell casts from different bosses — preserving lethal 35% HP hits while eliminating unavoidable simultaneous 3+ AoE instant wipes.
+- **Configurable Carrier Pool Exhaustion Logging (`Bounty.LogPoolExhausted`):**
+  - Added `GlobalScalingObjectives.Bounty.LogPoolExhausted` (default `1`) to toggle console `CarrierPool exhausted` error messages on or off for debugging vs. clean production logs.
+- **15 New Tactical Community `.ini` Packs (300+ Total Presets):**
+  - Added 15 new community packs featuring multi-section role-based councils (`Rank 3` CC-immune leaders + `Rank 2` CC/interrupt-eligible champions), 7 additional large-scale Army Battles, Classic/TBC/WotLK/Shadowlands/Dragonflight tributes, world folklore packs, and 3v3 Gladiator Arena teams.
+- **AI-Assisted Custom `.ini` Pack Workflow Guide:**
+  - Documented a 1-line PowerShell index generator in `README.md` so server admins can feed a compact summary of their existing `.ini` library to any AI and generate brand-new packs with zero duplicate section IDs.
+
+### Fixed
+- **Playerbot Detection & RAM Carrier Pool Exhaustion (`IsBotSessionSafe`):**
+  - Upgraded `IsLikelyBotPlayer()` with a portable C++17 SFINAE template (`IsBotSessionSafe`) detecting `WorldSession::IsHeadless()`, `WorldSession::IsBot()`, and bot address strings across all AzerothCore / `mod-playerbots` forks (preventing hundreds of background Playerbots from triggering `AutoSpawn` and exhausting the 200-shell RAM carrier pool).
+- **Invalid Venomous Affix Aura (`33902` → `22577`):**
+  - Replaced missing WotLK 3.3.5a Spell ID `33902` on the **Venomous** champion affix, built-in starter presets, and `.conf` comments with valid toxic visual aura `22577`, eliminating `CastSpell: unknown spell 33902` console errors.
+
+---
+
 ## [v2.1.0] - 2026-12-31 — 10-Boss Grand Councils, Army Mode, Level-Aware Rewards & Anti-OS Balance
 
 ### Added
