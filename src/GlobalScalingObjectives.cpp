@@ -282,6 +282,108 @@ namespace
             return true;
     }
 
+    template <typename M, typename = void>
+    struct HasMapGetAreaId4 : std::false_type {};
+    template <typename M>
+    struct HasMapGetAreaId4<M, std::void_t<decltype(std::declval<M const*>()->GetAreaId(uint32(0), 0.0f, 0.0f, 0.0f))>> : std::true_type {};
+
+    template <typename M, typename = void>
+    struct HasMapGetAreaId3 : std::false_type {};
+    template <typename M>
+    struct HasMapGetAreaId3<M, std::void_t<decltype(std::declval<M const*>()->GetAreaId(0.0f, 0.0f, 0.0f))>> : std::true_type {};
+
+    template <typename M>
+    uint32 GetAreaIdSafe(M const* map, uint32 phase, float x, float y, float z)
+    {
+        if (!map)
+            return 0u;
+        if constexpr (HasMapGetAreaId4<M>::value)
+            return map->GetAreaId(phase, x, y, z);
+        else if constexpr (HasMapGetAreaId3<M>::value)
+            return map->GetAreaId(x, y, z);
+        else
+            return 0u;
+    }
+
+    template <typename A, typename = void>
+    struct HasAreaFlagsField : std::false_type {};
+    template <typename A>
+    struct HasAreaFlagsField<A, std::void_t<decltype(std::declval<A const&>().flags)>> : std::true_type {};
+
+    template <typename A, typename = void>
+    struct HasAreaZoneField : std::false_type {};
+    template <typename A>
+    struct HasAreaZoneField<A, std::void_t<decltype(std::declval<A const&>().zone)>> : std::true_type {};
+
+    bool IsMajorCapitalZoneId(uint32 zid)
+    {
+        switch (zid)
+        {
+            case 1519u: // Stormwind City
+            case 1537u: // Ironforge
+            case 1637u: // Orgrimmar
+            case 1638u: // Thunder Bluff
+            case 1657u: // Darnassus
+            case 1497u: // Undercity
+            case 3487u: // Silvermoon City
+            case 3557u: // The Exodar
+            case 3703u: // Shattrath City
+            case 4395u: // Dalaran
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // Detects Capitals, Cities, Sanctuaries, Neutral/Faction Towns & Rested Hubs via AreaTable.dbc flags
+    bool IsProtectedCityOrSanctuaryArea(uint32 areaId, uint32 zoneId = 0u)
+    {
+        if (IsMajorCapitalZoneId(zoneId) || IsMajorCapitalZoneId(areaId))
+            return true;
+
+        // WoW 3.3.5a AreaTable.dbc flags:
+        // 0x00000100 = CAPITAL, 0x00000200 = CITY, 0x00000800 = SANCTUARY,
+        // 0x00200000 = TOWN, 0x00400000 = REST_ZONE_HORDE, 0x00800000 = REST_ZONE_ALLIANCE
+        constexpr uint32 PROTECTED_AREA_MASK = 0x00E00B00u;
+
+        auto checkEntry = [&](uint32 id, uint32& outParent) -> bool
+        {
+            outParent = 0u;
+            if (id == 0u)
+                return false;
+            AreaTableEntry const* ae = sAreaTableStore.LookupEntry(id);
+            if (!ae)
+                return false;
+            uint32 fl = 0u;
+            if constexpr (HasAreaFlagsField<AreaTableEntry>::value)
+                fl = ae->flags;
+            if constexpr (HasAreaZoneField<AreaTableEntry>::value)
+                outParent = ae->zone;
+            if (IsMajorCapitalZoneId(outParent))
+                return true;
+            return (fl & PROTECTED_AREA_MASK) != 0u;
+        };
+
+        uint32 parentZone = 0u;
+        if (checkEntry(areaId, parentZone))
+            return true;
+        uint32 dummy = 0u;
+        if (parentZone != 0u && parentZone != areaId && checkEntry(parentZone, dummy))
+            return true;
+        if (zoneId != 0u && zoneId != areaId && zoneId != parentZone && checkEntry(zoneId, dummy))
+            return true;
+        return false;
+    }
+
+    bool IsPlayerInProtectedCityOrSanctuary(Player const* player)
+    {
+        if (!player)
+            return false;
+        if (player->HasByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_SANCTUARY))
+            return true;
+        return IsProtectedCityOrSanctuaryArea(player->GetAreaId(), player->GetZoneId());
+    }
+
     uint64 GetSteadyNowMs()
     {
         return static_cast<uint64>(
@@ -915,6 +1017,7 @@ namespace ObjConfig
     bool BountyNeutralUntilAttacked = true;
     bool BountyEscortsEnable = true;
     bool BountyAllowInInstances = false;   // Optional neutral Intruder Lieutenant in Dungeons/Raids (OFF by default)
+    bool BountyAllowInCities = false;      // Protect capitals, cities, towns & sanctuaries from spawns (OFF by default)
     bool BountyWorldAnnounceT3 = true;
 	bool BountyLogPoolExhausted = true;
     uint32 BountyScanRadius = 250;
@@ -2520,7 +2623,8 @@ static void SendAddonConfigSync(Player* player)
              << (isAdmin ? 1 : 0) << "|"
              << (ObjConfig::BountyAffixesEnable ? 1 : 0) << "|"
              << ObjConfig::BountyAffixesCount << "|"
-             << static_cast<uint32>(ObjConfig::BountyAffixesPoolMask);
+             << static_cast<uint32>(ObjConfig::BountyAffixesPoolMask) << "|"
+             << (ObjConfig::BountyAllowInCities ? 1 : 0);
 
         oss2 << "CFG2|"
              << ObjConfig::EmblemItemId << "|"
@@ -3555,6 +3659,8 @@ static void TryStartZoneObjectiveForPlayer(Player* player, bool forceNew)
     GetMapEnv(map, isDun, isRaid, isBG);
     if (isDun || isRaid || isBG)
         return;
+    if (IsPlayerInProtectedCityOrSanctuary(player))
+        return;
 
     uint32 mapId = map->GetId();
     uint32 zoneId = player->GetZoneId();
@@ -3794,6 +3900,7 @@ static int32 EvaluateOpenSpawnSpot(
     float y,
     float refZ,
     bool isInstance,
+    bool allowInCities,
     bool allowDeepFallback,
     float checkRadius,
     float maxDeltaZ,
@@ -3813,6 +3920,12 @@ static int32 EvaluateOpenSpawnSpot(
 
     if (!isInstance)
     {
+        if (!allowInCities)
+        {
+            uint32 candArea = GetAreaIdSafe(map, phase, x, y, z);
+            if (candArea != 0u && IsProtectedCityOrSanctuaryArea(candArea))
+                return -900;
+        }
         if (HasOverheadObstruction(map, phase, x, y, z))
             return -600;
         score += IsOutdoorsSafe(map, phase, x, y, z) ? 20 : -30;
@@ -3856,7 +3969,8 @@ static Position ComputeSafeFormationPos(
     Position const& center,
     float desiredRadius,
     float desiredAngle,
-    bool isInstance)
+    bool isInstance,
+    bool allowInCities)
 {
     float tx = center.GetPositionX();
     float ty = center.GetPositionY();
@@ -3887,6 +4001,12 @@ static Position ComputeSafeFormationPos(
                 continue;
             if (IsUnderWaterSafe(map, phase, bx, by, bz))
                 continue;
+            if (!isInstance && !allowInCities)
+            {
+                uint32 slotArea = GetAreaIdSafe(map, phase, bx, by, bz);
+                if (slotArea != 0u && IsProtectedCityOrSanctuaryArea(slotArea))
+                    continue;
+            }
             if (!isInstance && HasOverheadObstruction(map, phase, bx, by, bz))
                 continue;
             // Verify clear VMAP ray from formation center to slot at waist & chest height
@@ -3902,7 +4022,7 @@ static Position ComputeSafeFormationPos(
     return center;
 }
 
-static Position ComputeSafeGroundSpawnPos(Player* player, Map* map, bool isInstance, uint8 targetTier, uint32 scanRadius, bool isLargeEncounter = false)
+static bool ComputeSafeGroundSpawnPos(Player* player, Map* map, bool isInstance, bool allowInCities, uint8 targetTier, uint32 scanRadius, bool isLargeEncounter, Position& outPos)
 {
     uint32 phase = player->GetPhaseMask();
     uint32 playerZone = player->GetZoneId();
@@ -3934,6 +4054,8 @@ static Position ComputeSafeGroundSpawnPos(Player* player, Map* map, bool isInsta
                 continue;
             CreatureTemplate const* cInfo = c->GetCreatureTemplate();
             if (!IsEligibleHostileTarget(c, cInfo, player))
+                continue;
+            if (!allowInCities && IsProtectedCityOrSanctuaryArea(c->GetAreaId(), c->GetZoneId()))
                 continue;
 
             float d = player->GetExactDist2d(c);
@@ -3991,14 +4113,17 @@ static Position ComputeSafeGroundSpawnPos(Player* player, Map* map, bool isInsta
 
                 // Candidate 0: Anchor's exact standing position (guaranteed walkable navmesh!)
                 float candZ = az;
-                int32 sc = EvaluateOpenSpawnSpot(map, phase, ax, ay, az, false, false, clearRadius, 2.5f, candZ);
+                int32 sc = EvaluateOpenSpawnSpot(map, phase, ax, ay, az, false, allowInCities, false, clearRadius, 2.5f, candZ);
                 if (sc > bestScore)
                 {
                     bestScore = sc;
                     bestPos = Position(ax, ay, candZ, ao);
                 }
                 if (bestScore >= 104)
-                    return bestPos;
+                {
+                    outPos = bestPos;
+                    return true;
+                }
 
                 // Candidates 1..5: Radial offsets around anchor with LOS verification from anchor
                 float baseAng = static_cast<float>(urand(0, 359)) * (3.14159265f / 180.0f);
@@ -4009,23 +4134,29 @@ static Position ComputeSafeGroundSpawnPos(Player* player, Map* map, bool isInsta
                     float tx = ax + off * std::cos(ang);
                     float ty = ay + off * std::sin(ang);
                     float tz = az;
-                    int32 offSc = EvaluateOpenSpawnSpot(map, phase, tx, ty, az, false, false, clearRadius, 3.0f, tz);
+                    int32 offSc = EvaluateOpenSpawnSpot(map, phase, tx, ty, az, false, allowInCities, false, clearRadius, 3.0f, tz);
                     if (offSc > bestScore && IsInLineOfSightSafe(map, phase, ax, ay, az + 1.8f, tx, ty, tz + 1.8f))
                     {
                         bestScore = offSc;
                         bestPos = Position(tx, ty, tz, ao);
                     }
                     if (bestScore >= 104)
-                        return bestPos;
+                    {
+                        outPos = bestPos;
+                        return true;
+                    }
                 }
             }
 
             if (bestScore > -500)
-                return bestPos;
+            {
+                outPos = bestPos;
+                return true;
+            }
         }
     }
 
-    // Player-relative fallback: test 12 fan angles & distances to avoid cliffs, walls, pillars, and bridges
+    // Player-relative fallback: test 12 fan angles & distances to avoid cliffs, walls, pillars, bridges & towns
     float baseDist = isInstance ? 16.0f : ((targetTier == 3) ? static_cast<float>(urand(50, 75)) : static_cast<float>(urand(38, 58)));
     static constexpr float fanOffsets[12] = { 0.0f, 0.30f, -0.30f, 0.65f, -0.65f, 1.05f, -1.05f, 1.57f, -1.57f, 2.20f, -2.20f, 3.14f };
 
@@ -4039,25 +4170,38 @@ static Position ComputeSafeGroundSpawnPos(Player* player, Map* map, bool isInsta
         float tx = px + baseDist * std::cos(ang);
         float ty = py + baseDist * std::sin(ang);
         float tz = pz;
-        int32 sc = EvaluateOpenSpawnSpot(map, phase, tx, ty, pz, isInstance, playerFlying, clearRadius, 6.0f, tz);
+        int32 sc = EvaluateOpenSpawnSpot(map, phase, tx, ty, pz, isInstance, allowInCities, playerFlying, clearRadius, 6.0f, tz);
         if (sc > bestFallbackScore)
         {
             bestFallbackScore = sc;
             bestFallback = Position(tx, ty, tz, orient + 3.14159265f);
         }
         if (bestFallbackScore >= 104)
-            return bestFallback;
+        {
+            outPos = bestFallback;
+            return true;
+        }
     }
 
     if (bestFallbackScore > -600)
-        return bestFallback;
+    {
+        outPos = bestFallback;
+        return true;
+    }
 
     float tx = px + baseDist * std::cos(orient);
     float ty = py + baseDist * std::sin(orient);
     float tz = ResolveLocalGroundZ(map, phase, tx, ty, pz, true);
     if (!std::isfinite(tz) || tz <= -50000.0f)
         tz = pz;
-    return Position(tx, ty, tz, orient + 3.14159265f);
+    if (!isInstance && !allowInCities)
+    {
+        uint32 fbArea = GetAreaIdSafe(map, phase, tx, ty, tz);
+        if (fbArea != 0u && IsProtectedCityOrSanctuaryArea(fbArea))
+            return false;
+    }
+    outPos = Position(tx, ty, tz, orient + 3.14159265f);
+    return true;
 }
 
 static void ApplyBossCCImmunity(Creature* boss)
@@ -4122,7 +4266,7 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
     uint32 mapId = map->GetId();
     uint32 zoneId = player->GetZoneId();
 
-    bool modOn = false, bountyOn = false, allowInst = false, afxOn = true, defaultNeutral = true, escortsOn = true, worldAnnT3 = true;
+    bool modOn = false, bountyOn = false, allowInst = false, allowCities = false, afxOn = true, defaultNeutral = true, escortsOn = true, worldAnnT3 = true;
     uint32 spawnMode = 1, scanRadius = 250, fallbackAuraId = 46231, afxCount = 1;
     uint8 afxPool = ObjConfig::BAFX_ALL_MASK;
     uint32 tierDur[4]    = { 0, 480, 600, 900 };
@@ -4136,6 +4280,7 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
         modOn          = ObjConfig::Enable;
         bountyOn       = ObjConfig::BountyEnable && (ObjConfig::ExcludedMaps.count(mapId) == 0);
         allowInst      = ObjConfig::BountyAllowInInstances;
+        allowCities    = ObjConfig::BountyAllowInCities;
         spawnMode      = ObjConfig::BountySpawnMode;
         defaultNeutral = ObjConfig::BountyNeutralUntilAttacked;
         escortsOn      = ObjConfig::BountyEscortsEnable;
@@ -4162,6 +4307,13 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
     {
         if (notifyIfNone && player->GetSession())
             ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r Instance Bounties are disabled (enable 'In Dun/Rd' in /gsobj config).");
+        return false;
+    }
+
+    if (!isDun && !isRaid && !allowCities && IsPlayerInProtectedCityOrSanctuary(player))
+    {
+        if (notifyIfNone && player->GetSession())
+            ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r Cannot spawn bounties inside cities, towns, or sanctuaries (use '.gsobj set incities on' to override).");
         return false;
     }
 
@@ -4236,7 +4388,14 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
 
         uint8 refLevel = static_cast<uint8>(std::clamp<uint32>(player->GetLevel(), 1u, 80u));
         bool isLargeEncounter = isCouncil || (!preset.Escorts.empty());
-        Position spawnPos = ComputeSafeGroundSpawnPos(player, map, (isDun || isRaid), targetTier, scanRadius, isLargeEncounter);
+        Position spawnPos;
+        if (!ComputeSafeGroundSpawnPos(player, map, (isDun || isRaid), allowCities, targetTier, scanRadius, isLargeEncounter, spawnPos))
+        {
+            if (notifyIfNone && player->GetSession())
+                ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r No valid open wilderness spot found outside nearby cities, towns, or sanctuaries.");
+            SendAddonObjectivesSync(player);
+            return false;
+        }
         float tx = spawnPos.GetPositionX();
         float ty = spawnPos.GetPositionY();
         float tz = spawnPos.GetPositionZ();
@@ -4323,7 +4482,7 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
             {
                 float cRad = (totalBosses == 2u) ? 4.5f : ((totalBosses <= 5u) ? 6.5f : 9.0f);
                 float cAng = spawnPos.GetOrientation() + (TWO_PI / static_cast<float>(totalBosses)) * static_cast<float>(bIdx);
-                bPos = ComputeSafeFormationPos(map, player->GetPhaseMask(), spawnPos, cRad, cAng, (isDun || isRaid));
+                bPos = ComputeSafeFormationPos(map, player->GetPhaseMask(), spawnPos, cRad, cAng, (isDun || isRaid), allowCities);
             }
 
             TempSummon* boss = map->SummonCreature(cEntry, bPos, nullptr, 0);
@@ -4461,7 +4620,7 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
                     float eAng   = (idxGlobal < ringSlots.size()) ? ringSlots[idxGlobal].Angle  : spawnPos.GetOrientation();
                     ++idxGlobal;
 
-                    Position escPos = ComputeSafeFormationPos(map, player->GetPhaseMask(), spawnPos, radius, eAng, (isDun || isRaid));
+                    Position escPos = ComputeSafeFormationPos(map, player->GetPhaseMask(), spawnPos, radius, eAng, (isDun || isRaid), allowCities);
                     if (TempSummon* esc = map->SummonCreature(escCarrier, escPos, nullptr, 0))
                     {
                         ++spawnedForCarrier;
@@ -5678,18 +5837,20 @@ static void SchedulePlayerRadarLoop(Player* player)
             {
                 // Optional Periodic World Event Auto-Spawn
                 uint32 autoInt = 0, autoChance = 35;
-                bool exclZone = false;
+                bool exclZone = false, allowCities = false;
                 {
                     std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
                     if (ObjConfig::Enable && ObjConfig::BountyEnable)
                     {
-                        autoInt    = ObjConfig::BountyAutoSpawnIntervalSec;
-                        autoChance = ObjConfig::BountyAutoSpawnChancePct;
-                        exclZone   = (ObjConfig::ExcludedZones.count(player->GetZoneId()) > 0);
+                        autoInt     = ObjConfig::BountyAutoSpawnIntervalSec;
+                        autoChance  = ObjConfig::BountyAutoSpawnChancePct;
+                        allowCities = ObjConfig::BountyAllowInCities;
+                        exclZone    = (ObjConfig::ExcludedZones.count(player->GetZoneId()) > 0) ||
+                                      (ObjConfig::ExcludedZones.count(player->GetAreaId()) > 0);
                     }
                 }
 
-                if (autoInt > 0 && !exclZone)
+                if (autoInt > 0 && !exclZone && (allowCities || !IsPlayerInProtectedCityOrSanctuary(player)))
                 {
                     if (nextAutoMs == 0)
                     {
@@ -5711,7 +5872,8 @@ static void SchedulePlayerRadarLoop(Player* player)
                             Cell::VisitObjects(player, srch, 160.0f);
                             bool hasHostiles = false;
                             for (Creature* c : nearHostiles)
-                                if (c && c->IsAlive() && IsEligibleHostileTarget(c, c->GetCreatureTemplate(), player))
+                                if (c && c->IsAlive() && IsEligibleHostileTarget(c, c->GetCreatureTemplate(), player) &&
+                                    (allowCities || !IsProtectedCityOrSanctuaryArea(c->GetAreaId(), c->GetZoneId())))
                                     { hasHostiles = true; break; }
 
                             if (hasHostiles)
@@ -5752,6 +5914,7 @@ void Global_Scaling_Objectives_WorldScript::OnAfterConfigLoad(bool reload)
         ObjConfig::BountyNeutralUntilAttacked = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.NeutralUntilAttacked", true);
         ObjConfig::BountyEscortsEnable        = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.Escorts.Enable", true);
         ObjConfig::BountyAllowInInstances     = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.AllowInInstances", false);
+        ObjConfig::BountyAllowInCities        = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.AllowInCities", false);
         ObjConfig::BountyWorldAnnounceT3      = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.Tier3.WorldAnnounce", true);
         ObjConfig::BountyScanRadius           = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.ScanRadius", 250u), 50u, 500u);
         ObjConfig::BountyAuraSpellId          = sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.AuraSpellId", 46231u);
@@ -5878,7 +6041,7 @@ void Global_Scaling_Objectives_WorldScript::OnAfterConfigLoad(bool reload)
         ObjConfig::StreakMax                  = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Streak.Max", 5u), 1u, 20u);
 
         ObjConfig::ExcludedMaps               = ParseUInt32Set(sConfigMgr->GetOption<std::string>("GlobalScalingObjectives.ExcludedMaps", ""));
-        ObjConfig::ExcludedZones              = ParseUInt32Set(sConfigMgr->GetOption<std::string>("GlobalScalingObjectives.ExcludedZones", "12,14,1,85,141,215,3430,3524,1519,1537,1637,1638,1657,1497,3703,4395"));
+        ObjConfig::ExcludedZones              = ParseUInt32Set(sConfigMgr->GetOption<std::string>("GlobalScalingObjectives.ExcludedZones", "12,14,1,85,141,215,3430,3524,1519,1537,1637,1638,1657,1497,3487,3557,3703,4395"));
     }
 
     if (reload)
@@ -6957,7 +7120,7 @@ Acore::ChatCommands::ChatCommandTable global_scaling_objectives_commandscript::G
 
 bool global_scaling_objectives_commandscript::HandleInfoCommand(ChatHandler* handler)
 {
-    bool en, zOn, bOn, bAfxOn, dOn, rOn, daOn, stOn, neut, esc, instAllow;
+    bool en, zOn, bOn, bAfxOn, dOn, rOn, daOn, stOn, neut, esc, instAllow, cityAllow;
     uint32 embId, customId, stPct, stMax, bAfxCnt, mode, autoInt;
     size_t presetCount;
     {
@@ -6969,6 +7132,7 @@ bool global_scaling_objectives_commandscript::HandleInfoCommand(ChatHandler* han
         neut        = ObjConfig::BountyNeutralUntilAttacked;
         esc         = ObjConfig::BountyEscortsEnable;
         instAllow   = ObjConfig::BountyAllowInInstances;
+        cityAllow   = ObjConfig::BountyAllowInCities;
         autoInt     = ObjConfig::BountyAutoSpawnIntervalSec;
         bAfxOn      = ObjConfig::BountyAffixesEnable;
         bAfxCnt     = ObjConfig::BountyAffixesCount;
@@ -6988,8 +7152,8 @@ bool global_scaling_objectives_commandscript::HandleInfoCommand(ChatHandler* han
         en ? "ENABLED" : "DISABLED", zOn ? "ON" : "OFF", bOn ? "ON" : "OFF",
         mode == 1 ? "TempSummon Nemesis" : "Promote Existing",
         dOn ? "ON" : "OFF", rOn ? "ON" : "OFF", daOn ? "ON" : "OFF");
-    handler->PSendSysMessage("Bounties -> Presets: {} | Neutral: {} | Escorts: {} | InInstances: {} | Affixes: {} (x{}) | AutoSpawn: {}s",
-        presetCount, neut ? "YES" : "NO", esc ? "YES" : "NO", instAllow ? "YES" : "NO",
+    handler->PSendSysMessage("Bounties -> Presets: {} | Neutral: {} | Escorts: {} | InCities: {} | InInstances: {} | Affixes: {} (x{}) | AutoSpawn: {}s",
+        presetCount, neut ? "YES" : "NO", esc ? "YES" : "NO", cityAllow ? "YES" : "NO", instAllow ? "YES" : "NO",
         bAfxOn ? "ON" : "OFF", bAfxCnt, autoInt);
     handler->PSendSysMessage("Rewards -> Emblem ItemID: {} | Custom ItemID: {} | Streak Bonus: {} (+{}% per stack, max {})",
         embId, customId, stOn ? "ON" : "OFF", stPct, stMax);
@@ -7182,7 +7346,7 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
     if (!keyArg)
     {
         handler->PSendSysMessage("Usage: .gsobj set <key> [value]");
-        handler->PSendSysMessage("Toggles: zone, bounty, bountyaffix, tempsummon, neutral, escorts, ininstances, bossdispelimmune, dungeon, raid, daily, autogen, chat, xp, streak");
+        handler->PSendSysMessage("Toggles: zone, bounty, bountyaffix, tempsummon, neutral, escorts, incities, ininstances, bossdispelimmune, dungeon, raid, daily, autogen, chat, xp, streak");
         handler->PSendSysMessage("Bounty/Tiers: bountyrad, maxhitpct, councilpacing, bountyaffixcount, affixpool, autospawnsec, autospawnchance, t1weight..t3weight, t1dur..t3dur, t1rank..t3rank, t1escrank..t3escrank");
         handler->PSendSysMessage("Affix Tuning: dispelreapply, thornred, thornrefl, thorncap, shadowdur, shadowcd, shadowred, shadowrefl, shadowcap, shadowlash, frostpulse, frostslow, frostslowdur");
         handler->PSendSysMessage("Affix Tuning 2: stormcharges, stormdmg, stormrad, stormkb, stormreapply, venomsplash, venomdot, venomstacks, venomdur, venomarmor, venomarmordur");
@@ -7275,6 +7439,7 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
         }
         else if (key == "neutral")           ok = tBool(ObjConfig::BountyNeutralUntilAttacked, "Bounty.NeutralUntilAttacked");
         else if (key == "escorts")           ok = tBool(ObjConfig::BountyEscortsEnable, "Bounty.Escorts");
+        else if (key == "incities")          ok = tBool(ObjConfig::BountyAllowInCities, "Bounty.AllowInCities");
         else if (key == "ininstances")       ok = tBool(ObjConfig::BountyAllowInInstances, "Bounty.AllowInInstances");
         else if (key == "bossdispelimmune")  ok = tBool(ObjConfig::BountyBossDispelImmune, "Bounty.BossDispelImmune");
         else if (key == "dungeon")           ok = tBool(ObjConfig::DungeonEnable, "Dungeon Objectives");

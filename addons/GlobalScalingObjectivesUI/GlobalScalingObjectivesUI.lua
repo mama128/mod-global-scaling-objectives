@@ -86,6 +86,7 @@ local OBJ = {
         neutral         = true,
         escorts         = true,
         inInstances     = false,
+        inCities        = false,
         autoSpawnSec    = 0,
         autoSpawnChance = 35,
         dungeon         = true,
@@ -107,12 +108,12 @@ local OBJ = {
         dunBoss         = 2,
         raidBoss        = 3,
         dailyCount      = 3,
-        emblemId         = 49426,
+        emblemId         = 0,
         customItemId     = 0,
         customItemCount  = 1,
         customItemChance = 100,
         customItemMode   = 0, -- 0=Add alongside Emblem, 1=Replace Emblem
-        customItemScope  = 0, -- 0=All Objectives, 1=Bounties Only, 2=Dun/Raid/T3 Only
+        customItemScope  = 0, -- 0=All Objectives, 1=Bounties Only, 2=Dun/Raid/T3 Only, 3=Non-Bounty Only
         zoneGold         = 25,  zoneEmb   = 1,
         dunGold         = 60,  dunEmb    = 3,
         raidGold        = 120, raidEmb   = 5,
@@ -1455,7 +1456,7 @@ do
 
     -- Footer navigation + quick actions
     local bPrev = CreateFrame("Button", nil, tabP, "UIPanelButtonTemplate")
-    bPrev:SetSize(60, 22)
+    bPrev:SetSize(64, 22)
     bPrev:SetPoint("TOPLEFT", 4, -404)
     bPrev:SetText("< Prev")
     bPrev:SetScript("OnClick", function()
@@ -1464,13 +1465,13 @@ do
     end)
 
     UI.presetPageLbl = tabP:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    UI.presetPageLbl:SetPoint("LEFT", bPrev, "RIGHT", 4, 0)
-    UI.presetPageLbl:SetWidth(104)
+    UI.presetPageLbl:SetPoint("LEFT", bPrev, "RIGHT", 8, 0)
+    UI.presetPageLbl:SetWidth(148)
     UI.presetPageLbl:SetJustifyH("CENTER")
 
     local bNext = CreateFrame("Button", nil, tabP, "UIPanelButtonTemplate")
-    bNext:SetSize(60, 22)
-    bNext:SetPoint("LEFT", UI.presetPageLbl, "RIGHT", 4, 0)
+    bNext:SetSize(64, 22)
+    bNext:SetPoint("LEFT", UI.presetPageLbl, "RIGHT", 8, 0)
     bNext:SetText("Next >")
     bNext:SetScript("OnClick", function()
         local maxOff = math.max(0, #OBJ.presets.filtered - ROWS_PER_PAGE)
@@ -1625,26 +1626,38 @@ do
         { uiKey = "cTempSummon",  label = "NemesisSpn", cmd = "tempsummon" },
         { uiKey = "cNeutral",     label = "Neutral",    cmd = "neutral" },
         { uiKey = "cEscorts",     label = "Escorts",    cmd = "escorts" },
-        { uiKey = "cInInst",      label = "In Dun/Rd",  cmd = "ininstances" },
+        { uiKey = "cInCities",    label = "In Cities",  cmd = "incities", tip = "Allow spawning Bounties inside Capitals, Cities, Towns & Sanctuaries (OFF = protected)." },
+        { uiKey = "cInInst",      label = "In Dun/Rd",  cmd = "ininstances", tip = "Allow spawning neutral Intruder Bounties inside Dungeons & Raids." },
         { uiKey = "cDungeon",     label = "Dun Obj",    cmd = "dungeon" },
         { uiKey = "cRaid",        label = "Raid Obj",   cmd = "raid" },
         { uiKey = "cDaily",       label = "Dailies",    cmd = "daily" },
         { uiKey = "cXP",          label = "QuestXP",    cmd = "xp" },
         { uiKey = "cStreak",      label = "Streak",     cmd = "streak" },
+        { uiKey = "cAutoGen",     label = "AutoGen",    cmd = "autogen", tip = "Automatically generate Zone/Instance Objectives when entering a new zone or dungeon." },
+        { uiKey = "cChat",        label = "Chat Msg",   cmd = "chat", tip = "Show server chat announcements for spawns and completions." },
     }
 
     for idx, def in ipairs(togDefs) do
         local col = (idx - 1) % 3
         local row = math.floor((idx - 1) / 3)
         local b = CreateFrame("Button", nil, tab2, "UIPanelButtonTemplate")
-        b:SetSize(130, 21)
-        b:SetPoint("TOPLEFT", 4 + col * 134, -20 - row * 24)
+        b:SetSize(144, 21)
+        b:SetPoint("TOPLEFT", 4 + col * 148, -20 - row * 24)
         b:SetScript("OnClick", function() SendServerCmd(".gsobj set " .. def.cmd) end)
+        if def.tip then
+            b:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_TOP")
+                GameTooltip:AddLine(def.label, 1, 0.85, 0.2)
+                GameTooltip:AddLine(def.tip, 1, 1, 1, true)
+                GameTooltip:Show()
+            end)
+            b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        end
         UI[def.uiKey] = b
     end
 
     local gHdr = tab2:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    gHdr:SetPoint("TOPLEFT", 4, -122)
+    gHdr:SetPoint("TOPLEFT", 4, -146)
     gHdr:SetText("Spawn Weights, Timers (sec) & Goals")
 
     UI.cfgBoxes = {}
@@ -1689,23 +1702,23 @@ do
         end
     end
 
-    AddPair(tab2, -144, "T1 Weight:",    "t1Weight",        "t1weight",         0, 1000,  "T1 Dur (s):",  "t1Dur",           "t1dur",           0, 7200)
-    AddPair(tab2, -170, "T2 Weight:",    "t2Weight",        "t2weight",         0, 1000,  "T2 Dur (s):",  "t2Dur",           "t2dur",           0, 7200)
-    AddPair(tab2, -196, "T3 Weight:",    "t3Weight",        "t3weight",         0, 1000,  "T3 Dur (s):",  "t3Dur",           "t3dur",           0, 7200)
-    AddPair(tab2, -222, "AutoSpn (s):",  "autoSpawnSec",    "autospawnsec",     0, 86400, "AutoSpn %:",   "autoSpawnChance", "autospawnchance", 1, 100)
-    AddPair(tab2, -248, "B.Affix Cnt:",  "bountyAffixCnt",  "bountyaffixcount", 0, 2,     "Zone Kills:",  "zoneKills",       "zonekills",       1, 100)
-    AddPair(tab2, -274, "Dun Trash:",    "dunTrash",        "duntrash",         0, 150,   "Dun Bosses:",  "dunBoss",         "dunboss",         1, 20)
-    AddPair(tab2, -300, "Raid Boss:",    "raidBoss",        "raidboss",         1, 20,    "Daily Count:", "dailyCount",      "dailycount",      1, 3)
+    AddPair(tab2, -168, "T1 Weight:",    "t1Weight",        "t1weight",         0, 1000,  "T1 Dur (s):",  "t1Dur",           "t1dur",           0, 7200)
+    AddPair(tab2, -194, "T2 Weight:",    "t2Weight",        "t2weight",         0, 1000,  "T2 Dur (s):",  "t2Dur",           "t2dur",           0, 7200)
+    AddPair(tab2, -220, "T3 Weight:",    "t3Weight",        "t3weight",         0, 1000,  "T3 Dur (s):",  "t3Dur",           "t3dur",           0, 7200)
+    AddPair(tab2, -246, "AutoSpn (s):",  "autoSpawnSec",    "autospawnsec",     0, 86400, "AutoSpn %:",   "autoSpawnChance", "autospawnchance", 1, 100)
+    AddPair(tab2, -272, "B.Affix Cnt:",  "bountyAffixCnt",  "bountyaffixcount", 0, 2,     "Zone Kills:",  "zoneKills",       "zonekills",       1, 100)
+    AddPair(tab2, -298, "Dun Trash:",    "dunTrash",        "duntrash",         0, 150,   "Dun Bosses:",  "dunBoss",         "dunboss",         1, 20)
+    AddPair(tab2, -324, "Raid Boss:",    "raidBoss",        "raidboss",         1, 20,    "Daily Count:", "dailyCount",      "dailycount",      1, 3)
 
     local foot = tab2:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    foot:SetPoint("TOPLEFT", 4, -334)
-    foot:SetWidth(270)
+    foot:SetPoint("TOPLEFT", 4, -360)
+    foot:SetWidth(316)
     foot:SetJustifyH("LEFT")
     foot:SetText("RAM-only tuning. AutoSpn 0 = manual only. Dur 0 = unlimited timer (in-combat grace always active).")
 
     local bRest = CreateFrame("Button", nil, tab2, "UIPanelButtonTemplate")
     bRest:SetSize(124, 22)
-    bRest:SetPoint("TOPRIGHT", -4, -334)
+    bRest:SetPoint("TOPRIGHT", -4, -360)
     bRest:SetText("Restore .conf")
     bRest:SetScript("OnClick", function() SendServerCmd(".reload config") end)
 
@@ -2465,12 +2478,15 @@ RefreshPanelUI = function()
     FormatToggleBtn(UI.cTempSummon,  "NemesisSpn", c.tempsummon)
     FormatToggleBtn(UI.cNeutral,     "Neutral",    c.neutral)
     FormatToggleBtn(UI.cEscorts,     "Escorts",    c.escorts)
+    FormatToggleBtn(UI.cInCities,    "In Cities",  c.inCities)
     FormatToggleBtn(UI.cInInst,      "In Dun/Rd",  c.inInstances)
     FormatToggleBtn(UI.cDungeon,     "Dun Obj",    c.dungeon)
     FormatToggleBtn(UI.cRaid,        "Raid Obj",   c.raid)
     FormatToggleBtn(UI.cDaily,       "Dailies",    c.daily)
     FormatToggleBtn(UI.cXP,          "QuestXP",    c.xp)
     FormatToggleBtn(UI.cStreak,      "Streak",     c.streak)
+    FormatToggleBtn(UI.cAutoGen,     "AutoGen",    c.autogen)
+    FormatToggleBtn(UI.cChat,        "Chat Msg",   c.chat)
 
     -- Tab 3: Affixes Quick Pool & Tester
     if UI.afxMasterBtn then
@@ -2806,10 +2822,13 @@ local function HandleAddonMessage(msg)
         if p[24] and p[24] ~= "" then
             OBJ.cfg.affixPoolMask = tonumber(p[24]) or 255
         end
+        if p[25] and p[25] ~= "" then
+            OBJ.cfg.inCities = (tonumber(p[25]) == 1)
+        end
         RefreshAllViews()
 
     elseif tag == "CFG2" then
-        OBJ.cfg.emblemId       = tonumber(p[2]) or 49426
+        OBJ.cfg.emblemId       = tonumber(p[2]) or 0
         OBJ.cfg.zoneGold       = tonumber(p[3]) or 25
         OBJ.cfg.zoneEmb        = tonumber(p[4]) or 1
         OBJ.cfg.t1Gold         = tonumber(p[5]) or 35

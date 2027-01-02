@@ -25,8 +25,8 @@ GlobalScalingObjectives.ExcludedMaps = ""
 # Comma-separated AreaTable Zone IDs protected from automatic World Event bounty spawns
 # Default protects starter zones & capital cities (Elwynn, Durotar, Dun Morogh, Tirisfal,
 # Teldrassil, Mulgore, Eversong, Azuremyst, Stormwind, Ironforge, Orgrimmar, Thunder Bluff,
-# Darnassus, Undercity, Shattrath, Dalaran).
-GlobalScalingObjectives.ExcludedZones = "12,14,1,85,141,215,3430,3524,1519,1537,1637,1638,1657,1497,3703,4395"
+# Darnassus, Undercity, Silvermoon, Exodar, Shattrath, Dalaran).
+GlobalScalingObjectives.ExcludedZones = "12,14,1,85,141,215,3430,3524,1519,1537,1637,1638,1657,1497,3487,3557,3703,4395"
 
 # ==============================================================================
 # 1. OVERWORLD ZONE OBJECTIVES
@@ -56,6 +56,10 @@ GlobalScalingObjectives.Bounty.NeutralUntilAttacked = 1
 
 # Spawn themed escort packs alongside Nemesis bounties (defined in .ini presets)
 GlobalScalingObjectives.Bounty.Escorts.Enable = 1
+
+# Protect capitals, cities, towns, and sanctuaries (Dalaran, Shattrath, Stormwind, Orgrimmar,
+# Booty Bay, Goldshire, etc.) from both automatic and manual bounty spawns (0 = protected, 1 = allow)
+GlobalScalingObjectives.Bounty.AllowInCities = 0
 
 # Optional: allow spawning neutral "Intruder" bounties inside Dungeons & Raids (OFF by default)
 GlobalScalingObjectives.Bounty.AllowInInstances = 0
