@@ -1,6 +1,6 @@
 /*
  * Copyright (C) 2016-2026 AzerothCore <http://www.azerothcore.org/>
- * Licensed under the AGPL v3 licenrse.
+ * Licensed under the AGPL v3 license.
  */
 
 #include "GlobalScalingObjectives.hpp"
@@ -6380,9 +6380,8 @@ void Global_Scaling_Objectives_WorldScript::OnAfterConfigLoad(bool reload)
         ObjConfig::BountySpawnMode            = std::min<uint32>(1u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.SpawnMode", 1u));
         ObjConfig::BountyNeutralUntilAttacked = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.NeutralUntilAttacked", true);
         ObjConfig::BountyEscortsEnable        = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.Escorts.Enable", true);
-        bool legacyAllowInst                  = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.AllowInInstances", false);
-        ObjConfig::BountyAllowInDungeons      = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.AllowInDungeons", legacyAllowInst);
-        ObjConfig::BountyAllowInRaids         = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.AllowInRaids", legacyAllowInst);
+        ObjConfig::BountyAllowInDungeons      = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.AllowInDungeons", false);
+        ObjConfig::BountyAllowInRaids         = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.AllowInRaids", false);
         ObjConfig::BountyAllowInCities        = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.AllowInCities", false);
         ObjConfig::BountyWorldAnnounceT3      = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.Tier3.WorldAnnounce", true);
         ObjConfig::BountyScanRadius           = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.ScanRadius", 250u), 50u, 500u);

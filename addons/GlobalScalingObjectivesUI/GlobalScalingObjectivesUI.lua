@@ -371,6 +371,7 @@ local UpdateSecureTargetMacro
 local ToggleMainPanel
 local ToggleTrackerHUD
 local OpenQuickMenu
+local OpenBountySpawnMenu
 local RefreshPresetBrowser
 local RequestPresetCatalog
 
@@ -650,7 +651,24 @@ do
     hudBountyBtn:SetSize(64, 18)
     hudBountyBtn:SetPoint("LEFT", UI.hudTargetBtn, "RIGHT", 4, 0)
     hudBountyBtn:SetText("Bounty")
-    hudBountyBtn:SetScript("OnClick", function() SendServerCmd(".gsobj bounty spawn") end)
+    hudBountyBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    hudBountyBtn:SetScript("OnClick", function(self, button)
+        if button == "RightButton" then
+            SendServerCmd(".gsobj bounty spawn")
+        elseif OpenBountySpawnMenu then
+            OpenBountySpawnMenu(self)
+        else
+            SendServerCmd(".gsobj bounty spawn")
+        end
+    end)
+    hudBountyBtn:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine("|cff33ccffSpawn Wanted Bounty|r")
+        GameTooltip:AddLine("|cff00ff00Left-Click:|r Choose Tier (T1 / T2 / T3 / Random)", 1, 1, 1)
+        GameTooltip:AddLine("|cff00ff00Right-Click:|r Quick Random Bounty", 0.85, 0.85, 0.85)
+        GameTooltip:Show()
+    end)
+    hudBountyBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
     UI.hudArrowBtn = CreateFrame("Button", nil, trackerHUD, "UIPanelButtonTemplate")
     UI.hudArrowBtn:SetSize(60, 18)
@@ -2985,6 +3003,39 @@ UIDropDownMenu_Initialize(quickDropdown, InitQuickDropdown, "MENU")
 
 OpenQuickMenu = function(anchorFrame)
     ToggleDropDownMenu(1, nil, quickDropdown, anchorFrame or "cursor", 0, 0)
+end
+
+local hudBountyDropdown = CreateFrame("Frame", "GSO_HUDBountyDropDown", UIParent, "UIDropDownMenuTemplate")
+
+local function InitHUDBountyDropdown(self, level)
+    local info = UIDropDownMenu_CreateInfo()
+    info.isTitle = true
+    info.notCheckable = true
+    info.text = "|cff33ccffSpawn Wanted Bounty|r"
+    UIDropDownMenu_AddButton(info, level)
+
+    local items = {
+        { text = "|cff66eeffTier 1 - Lieutenant (Solo)|r", func = function() SendServerCmd(".gsobj bounty 1") end },
+        { text = "|cffffaa33Tier 2 - Champion (Group)|r",  func = function() SendServerCmd(".gsobj bounty 2") end },
+        { text = "|cffff5555Tier 3 - Nemesis (World)|r",  func = function() SendServerCmd(".gsobj bounty 3") end },
+        { text = "|cffffffffRandom (T1 / T2 / T3)|r",     func = function() SendServerCmd(".gsobj bounty spawn") end },
+        { text = "|cff40ff80Preset Browser...|r",         func = function() RefreshPanelUI(); SelectTab(2); panel:Show() end },
+        { text = "|cffccccccClear Active Bounty|r",       func = function() SendServerCmd(".gsobj bounty clear") end },
+    }
+
+    for _, def in ipairs(items) do
+        local btn = UIDropDownMenu_CreateInfo()
+        btn.notCheckable = true
+        btn.text = def.text
+        btn.func = def.func
+        UIDropDownMenu_AddButton(btn, level)
+    end
+end
+
+UIDropDownMenu_Initialize(hudBountyDropdown, InitHUDBountyDropdown, "MENU")
+
+OpenBountySpawnMenu = function(anchorFrame)
+    ToggleDropDownMenu(1, nil, hudBountyDropdown, anchorFrame or "cursor", 0, 0)
 end
 
 local minimapBtn = CreateFrame("Button", "GSO_MinimapButton", Minimap)
