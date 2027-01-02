@@ -883,6 +883,7 @@ namespace ObjConfig
         uint32 CameraShake = 0;
         uint32 WeatherType = 0;
         float WeatherGrade = 0.0f;
+        bool WeatherActive = false;
         uint32 Phase50Model = 0;
         std::string YellAggro;
         std::string YellPhase50;
@@ -985,6 +986,8 @@ namespace ObjConfig
         uint32 TotalDailiesDone = 0;
         uint32 TotalGoldEarned = 0;
         uint32 TotalEmblemsEarned = 0;
+        uint64 XpBuffExpireMs = 0;
+        uint32 XpBuffPct = 0;
     };
 
     std::shared_mutex ConfigMutex;
@@ -1102,6 +1105,35 @@ namespace ObjConfig
         uint8 Stacks = 1;
     };
 
+    struct PlayerWeatherState
+    {
+        bool Active = false;
+        bool FadingOut = false;
+        uint32 Generation = 0;
+        uint32 RawType = 0;
+        float CurrentGrade = 0.0f;
+        float TargetGrade = 0.0f;
+        uint32 StepIndex = 0;
+        uint32 TotalSteps = 5;
+        uint32 StepIntervalMs = 1200;
+        uint64 SourceBossGuid = 0;
+    };
+
+    // Atmosphere FX: WeatherVibe-inspired smooth Weather & Dual-Layer Camera Shake
+    bool   BountyWeatherEnable       = true;
+    uint32 BountyWeatherFadeInSec    = 6;     // 0..30s smooth stepped ramp-in
+    uint32 BountyWeatherFadeOutSec   = 8;     // 0..30s smooth stepped fade-out on death/evade/despawn
+    uint32 BountyWeatherSteps        = 5;     // 1..12 transition steps
+    uint32 BountyWeatherIntensityPct = 100;   // 20..150% grade multiplier (clamped 0.0001..0.9999)
+    uint32 BountyWeatherRadius       = 120;   // 40..250 yd player radius
+
+    bool   BountyShakeEnable         = true;
+    uint32 BountyShakeIntensityPct   = 100;   // 10..300% amplitude scaling
+    uint32 BountyShakeDurationMs     = 1200;  // 300..5000 ms shake duration
+    uint32 BountyShakePulses         = 2;     // 1..5 native SMSG_CAMERA_SHAKE pulses (350ms spacing)
+    uint32 BountyShakeEvents         = 7;     // Bitmask: 1=Spawn, 2=Aggro, 4=Phase50%, 8=Death
+    bool   BountyShakeAllT3          = true;  // Auto-apply epic shake on all Tier 3 Nemesis bosses
+
     // Instance & Daily goals
     uint32 DungeonTrashCount = 20;
     uint32 DungeonBossCount = 2;
@@ -1124,6 +1156,17 @@ namespace ObjConfig
     uint32 RaidEmblems = 5;
     uint32 DailyGold = 50;
     uint32 DailyEmblems = 2;
+
+    // XP Bonus System (Per-Objective Completion % + Passive Kill/Bounty/Buff XP)
+    uint32 ZoneXpPct          = 100;   // 0..1000% QuestXP multiplier
+    uint32 TierXpPct[4]       = { 0, 100, 150, 225 };
+    uint32 DungeonXpPct       = 150;
+    uint32 RaidXpPct          = 250;
+    uint32 DailyXpPct         = 125;
+    uint32 KillStreakXpPct    = 5;     // 0..100% passive mob kill XP per active Streak stack
+    uint32 BountyKillXpPct    = 50;    // 0..500% bonus kill XP on Bounties/Escorts (Escort 0.5x, T1 1x, T2 1.5x, T3 2x)
+    uint32 XpBuffPct          = 15;    // 0..200% temporary XP buff granted on any objective completion (0 = off)
+    uint32 XpBuffDurationSec  = 600;   // 0..3600s duration (refreshed on each objective completion)
 
     // Streak
     bool StreakEnable = true;
@@ -1156,6 +1199,7 @@ namespace ObjConfig
     std::unordered_map<uint64, ObjectGuid> EscortToBossGuid;
     std::unordered_map<uint64, CouncilGroupState> CouncilGroups;
     std::unordered_map<uint64, uint64> CreatureToCouncilId;
+    std::unordered_map<uint64, PlayerWeatherState> PlayerWeatherStates;
     uint64 NextCouncilGroupId = 1;
 
     // Subscribed human addon clients (protected strictly by AddonMutex)
@@ -1171,6 +1215,11 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
 static void TryStartZoneObjectiveForPlayer(Player* player, bool forceNew);
 static void TryStartInstanceObjectiveForPlayer(Player* player);
 static void TickActiveBountyAffixMechanics(Creature* target, Map* map);
+static void StartPlayerWeatherFadeIn(Player* player, uint32 rawType, float rawGrade, uint64 sourceBossGuid);
+static void StartPlayerWeatherFadeOut(Player* player, uint64 sourceBossGuid = 0);
+static void FadeOutBossWeatherForNearby(Map* map, uint64 bossGuid);
+static void TriggerPlayerCameraShake(Player* player, uint32 rawShakeId, uint8 eventBit, float eventMult = 1.0f);
+static void TriggerBossCameraShakeForNearby(Creature* source, Map* map, uint32 rawShakeId, uint8 tier, uint8 eventBit, float eventMult = 1.0f);
 
 //==================================================================================================
 // Bounty Affix Helpers
@@ -2593,7 +2642,7 @@ static void SendAddonConfigSync(Player* player)
         return;
 
     bool isAdmin = player->GetSession() && player->GetSession()->GetSecurity() >= SEC_ADMINISTRATOR;
-    std::ostringstream oss1, oss2, oss3, oss4;
+    std::ostringstream oss1, oss2, oss3, oss4, oss5, oss6;
 
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
@@ -2665,12 +2714,40 @@ static void SendAddonConfigSync(Player* player)
              << std::fixed << std::setprecision(1) << ObjConfig::AffixTidecallerHealPct << "|"
              << ObjConfig::AffixDispelReapplyDelayMs << "|"
              << ObjConfig::AffixStormcallerReapplyDelayMs;
+
+        oss5 << "CFG5|"
+             << (ObjConfig::BountyWeatherEnable ? 1 : 0) << "|"
+             << ObjConfig::BountyWeatherFadeInSec << "|"
+             << ObjConfig::BountyWeatherFadeOutSec << "|"
+             << ObjConfig::BountyWeatherSteps << "|"
+             << ObjConfig::BountyWeatherIntensityPct << "|"
+             << (ObjConfig::BountyShakeEnable ? 1 : 0) << "|"
+             << ObjConfig::BountyShakeIntensityPct << "|"
+             << ObjConfig::BountyShakeDurationMs << "|"
+             << ObjConfig::BountyShakePulses << "|"
+             << ObjConfig::BountyShakeEvents << "|"
+             << (ObjConfig::BountyShakeAllT3 ? 1 : 0);
+
+        oss6 << "CFG6|"
+             << ObjConfig::ZoneXpPct << "|"
+             << ObjConfig::TierXpPct[1] << "|"
+             << ObjConfig::TierXpPct[2] << "|"
+             << ObjConfig::TierXpPct[3] << "|"
+             << ObjConfig::DungeonXpPct << "|"
+             << ObjConfig::RaidXpPct << "|"
+             << ObjConfig::DailyXpPct << "|"
+             << ObjConfig::KillStreakXpPct << "|"
+             << ObjConfig::BountyKillXpPct << "|"
+             << ObjConfig::XpBuffPct << "|"
+             << ObjConfig::XpBuffDurationSec;
     }
 
     SendAddonPacket(player, oss1.str());
     SendAddonPacket(player, oss2.str());
     SendAddonPacket(player, oss3.str());
     SendAddonPacket(player, oss4.str());
+    SendAddonPacket(player, oss5.str());
+    SendAddonPacket(player, oss6.str());
 }
 
 static void SendAddonObjectivesSync(Player* player)
@@ -2762,11 +2839,16 @@ static void SendAddonObjectivesSync(Player* player)
     }
 
     {
+        uint64 nowMs = GetSteadyNowMs();
+        uint32 buffRemSec = (snap.XpBuffExpireMs > nowMs && snap.XpBuffPct > 0)
+            ? static_cast<uint32>((snap.XpBuffExpireMs - nowMs) / 1000ULL) : 0u;
+        uint32 activeBuffPct = (buffRemSec > 0u) ? snap.XpBuffPct : 0u;
         std::ostringstream oss;
         oss << "STATS|" << snap.Streak << "|" << snap.TotalCompleted
             << "|" << snap.TotalZoneDone << "|" << snap.TotalBountiesDone
             << "|" << snap.TotalInstancesDone << "|" << snap.TotalDailiesDone
-            << "|" << snap.TotalGoldEarned << "|" << snap.TotalEmblemsEarned;
+            << "|" << snap.TotalGoldEarned << "|" << snap.TotalEmblemsEarned
+            << "|" << activeBuffPct << "|" << buffRemSec;
         SendAddonPacket(player, oss.str());
     }
 }
@@ -2915,6 +2997,320 @@ static void SendAddonPresetCatalog(Player* player)
 }
 
 //==================================================================================================
+// Atmosphere FX: WeatherVibe-Inspired Smooth Weather & Dual-Layer Camera Shake
+//==================================================================================================
+
+static uint32 ResolveWeatherStateForIntensity(uint32 rawType, float grade)
+{
+    // Legacy .ini shorthand (1=Rain, 2=Snow, 3=Sandstorm) escalates Light -> Medium -> Heavy like WeatherVibe
+    if (rawType == 1u) // Rain family
+        return (grade <= 0.35f) ? 3u : ((grade <= 0.70f) ? 4u : 5u);
+    if (rawType == 2u) // Snow family
+        return (grade <= 0.35f) ? 6u : ((grade <= 0.70f) ? 7u : 8u);
+    if (rawType == 3u) // Sandstorm family
+        return (grade <= 0.35f) ? 22u : ((grade <= 0.70f) ? 41u : 42u);
+    // Direct WoW 3.3.5a WeatherState IDs (4/5 Rain, 6/7/8 Snow, 22/41/42 Sandstorm, 86 Thunders, 90/106 Black)
+    if (rawType == 4u || rawType == 5u)
+        return (grade <= 0.35f) ? 3u : ((grade <= 0.70f) ? 4u : rawType);
+    if (rawType == 6u || rawType == 7u || rawType == 8u)
+        return (grade <= 0.35f) ? 6u : ((grade <= 0.70f) ? 7u : rawType);
+    if (rawType == 22u || rawType == 41u || rawType == 42u)
+        return (grade <= 0.35f) ? 22u : ((grade <= 0.70f) ? 41u : rawType);
+    return rawType;
+}
+
+static void SendSmoothWeatherPacket(Player* player, uint32 state, float grade)
+{
+    if (!player || !player->IsInWorld() || !player->GetSession() || IsLikelyBotPlayer(player))
+        return;
+    // WeatherVibe rule: non-fine grades strictly within (0, 1) to avoid 3.3.5a client glitching at 0.0 / 1.0
+    float g = (state == 0u) ? 0.0f : std::clamp(grade, 0.0001f, 0.9999f);
+    WorldPacket data(SMSG_WEATHER, 9);
+    data << uint32(state) << float(g) << uint8(0); // uint8(0) = smooth client interpolation
+    player->GetSession()->SendPacket(&data);
+}
+
+static void SchedulePlayerWeatherStep(Player* player, uint32 generation, uint32 delayMs)
+{
+    if (!player || !player->IsInWorld() || IsLikelyBotPlayer(player))
+        return;
+    uint64 pGuid = player->GetGUID().GetRawValue();
+    player->m_Events.AddEvent(new ObjCallbackEvent(
+        [player, pGuid, generation]()
+        {
+            if (!player || !player->IsInWorld())
+                return;
+
+            uint32 stateToSend = 0u;
+            float gradeToSend = 0.0f;
+            bool scheduleNext = false;
+            uint32 nextDelayMs = 1000u;
+
+            {
+                std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                auto it = ObjConfig::PlayerWeatherStates.find(pGuid);
+                if (it == ObjConfig::PlayerWeatherStates.end() || it->second.Generation != generation)
+                    return;
+
+                auto& ws = it->second;
+                ++ws.StepIndex;
+                float t = (ws.TotalSteps > 0u)
+                    ? std::clamp(static_cast<float>(ws.StepIndex) / static_cast<float>(ws.TotalSteps), 0.0f, 1.0f)
+                    : 1.0f;
+
+                if (!ws.FadingOut)
+                {
+                    float nextG = 0.08f + (ws.TargetGrade - 0.08f) * t;
+                    ws.CurrentGrade = std::clamp(nextG, 0.0001f, 0.9999f);
+                    stateToSend     = ResolveWeatherStateForIntensity(ws.RawType, ws.CurrentGrade);
+                    gradeToSend     = ws.CurrentGrade;
+                    if (ws.StepIndex < ws.TotalSteps)
+                    {
+                        scheduleNext = true;
+                        nextDelayMs  = ws.StepIntervalMs;
+                    }
+                }
+                else
+                {
+                    if (ws.StepIndex >= ws.TotalSteps)
+                    {
+                        stateToSend = 0u; // WEATHER_STATE_FINE -> natural sky clear
+                        gradeToSend = 0.0f;
+                        ws.Active = false;
+                        ws.FadingOut = false;
+                        ws.CurrentGrade = 0.0f;
+                        ws.SourceBossGuid = 0;
+                    }
+                    else
+                    {
+                        float nextG = ws.TargetGrade * (1.0f - t);
+                        ws.CurrentGrade = std::clamp(nextG, 0.0001f, 0.9999f);
+                        stateToSend     = ResolveWeatherStateForIntensity(ws.RawType, ws.CurrentGrade);
+                        gradeToSend     = ws.CurrentGrade;
+                        scheduleNext    = true;
+                        nextDelayMs     = ws.StepIntervalMs;
+                    }
+                }
+            }
+
+            SendSmoothWeatherPacket(player, stateToSend, gradeToSend);
+            if (scheduleNext)
+                SchedulePlayerWeatherStep(player, generation, nextDelayMs);
+        }
+    ), player->m_Events.CalculateTime(std::max<uint32>(50u, delayMs)));
+}
+
+static void StartPlayerWeatherFadeIn(Player* player, uint32 rawType, float rawGrade, uint64 sourceBossGuid)
+{
+    if (!player || !player->IsInWorld() || IsLikelyBotPlayer(player) || rawType == 0u)
+        return;
+
+    bool wEnable = true;
+    uint32 fadeInSec = 6u, steps = 5u, intensPct = 100u;
+    {
+        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+        wEnable   = ObjConfig::Enable && ObjConfig::BountyWeatherEnable;
+        fadeInSec = ObjConfig::BountyWeatherFadeInSec;
+        steps     = std::clamp<uint32>(ObjConfig::BountyWeatherSteps, 1u, 12u);
+        intensPct = std::clamp<uint32>(ObjConfig::BountyWeatherIntensityPct, 20u, 150u);
+    }
+    if (!wEnable)
+        return;
+
+    float scaledGrade = std::clamp((rawGrade > 0.01f ? rawGrade : 0.75f) * (static_cast<float>(intensPct) / 100.0f), 0.12f, 0.9999f);
+    uint64 pGuid = player->GetGUID().GetRawValue();
+    uint32 gen = 0u;
+    uint32 stepMs = (fadeInSec > 0u && steps > 1u) ? std::max<uint32>(250u, (fadeInSec * 1000u) / steps) : 0u;
+
+    {
+        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+        auto& ws = ObjConfig::PlayerWeatherStates[pGuid];
+        gen = ++ws.Generation;
+        ws.Active         = true;
+        ws.FadingOut      = false;
+        ws.RawType        = rawType;
+        ws.TargetGrade    = scaledGrade;
+        ws.SourceBossGuid = sourceBossGuid;
+        if (stepMs == 0u)
+        {
+            ws.CurrentGrade = scaledGrade;
+            ws.StepIndex    = 1u;
+            ws.TotalSteps   = 1u;
+        }
+        else
+        {
+            ws.CurrentGrade   = std::min(scaledGrade, 0.12f);
+            ws.StepIndex      = 0u;
+            ws.TotalSteps     = steps;
+            ws.StepIntervalMs = stepMs;
+        }
+    }
+
+    if (stepMs == 0u)
+    {
+        SendSmoothWeatherPacket(player, ResolveWeatherStateForIntensity(rawType, scaledGrade), scaledGrade);
+    }
+    else
+    {
+        float initG = std::min(scaledGrade, 0.12f);
+        SendSmoothWeatherPacket(player, ResolveWeatherStateForIntensity(rawType, initG), initG);
+        SchedulePlayerWeatherStep(player, gen, stepMs);
+    }
+}
+
+static void StartPlayerWeatherFadeOut(Player* player, uint64 sourceBossGuid)
+{
+    if (!player || !player->IsInWorld() || IsLikelyBotPlayer(player))
+        return;
+
+    uint32 fadeOutSec = 8u, steps = 5u;
+    {
+        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+        fadeOutSec = ObjConfig::BountyWeatherFadeOutSec;
+        steps      = std::clamp<uint32>(ObjConfig::BountyWeatherSteps, 1u, 12u);
+    }
+
+    uint64 pGuid = player->GetGUID().GetRawValue();
+    uint32 gen = 0u;
+    uint32 stepMs = (fadeOutSec > 0u && steps > 1u) ? std::max<uint32>(250u, (fadeOutSec * 1000u) / steps) : 0u;
+    bool shouldRun = false;
+
+    {
+        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+        auto it = ObjConfig::PlayerWeatherStates.find(pGuid);
+        if (it == ObjConfig::PlayerWeatherStates.end() || !it->second.Active)
+            return;
+        if (sourceBossGuid != 0 && it->second.SourceBossGuid != 0 && it->second.SourceBossGuid != sourceBossGuid)
+            return;
+        if (it->second.FadingOut)
+            return;
+
+        auto& ws = it->second;
+        gen = ++ws.Generation;
+        ws.FadingOut = true;
+        ws.TargetGrade = std::max(0.10f, ws.CurrentGrade);
+        ws.StepIndex = 0u;
+        ws.TotalSteps = (stepMs == 0u) ? 1u : (steps + 1u);
+        ws.StepIntervalMs = stepMs;
+        if (stepMs == 0u)
+        {
+            ws.Active = false;
+            ws.FadingOut = false;
+            ws.CurrentGrade = 0.0f;
+            ws.SourceBossGuid = 0;
+        }
+        shouldRun = true;
+    }
+
+    if (!shouldRun)
+        return;
+
+    if (stepMs == 0u)
+        SendSmoothWeatherPacket(player, 0u, 0.0f);
+    else
+        SchedulePlayerWeatherStep(player, gen, stepMs);
+}
+
+static void FadeOutBossWeatherForNearby(Map* map, uint64 bossGuid)
+{
+    if (!map || bossGuid == 0)
+        return;
+    auto const& players = map->GetPlayers();
+    for (auto itr = players.begin(); itr != players.end(); ++itr)
+        if (Player* p = itr->GetSource())
+            if (p->IsInWorld() && !IsLikelyBotPlayer(p))
+                StartPlayerWeatherFadeOut(p, bossGuid);
+}
+
+static void TriggerPlayerCameraShake(Player* player, uint32 rawShakeId, uint8 eventBit, float eventMult)
+{
+    if (!player || !player->IsInWorld() || !player->GetSession() || IsLikelyBotPlayer(player))
+        return;
+
+    bool sEnable = true;
+    uint32 intensPct = 100u, durMs = 1200u, pulses = 2u;
+    {
+        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+        sEnable   = ObjConfig::Enable && ObjConfig::BountyShakeEnable;
+        intensPct = std::clamp<uint32>(ObjConfig::BountyShakeIntensityPct, 10u, 300u);
+        durMs     = std::clamp<uint32>(ObjConfig::BountyShakeDurationMs, 300u, 5000u);
+        pulses    = std::clamp<uint32>(ObjConfig::BountyShakePulses, 1u, 5u);
+    }
+    if (!sEnable)
+        return;
+
+    uint32 dbcId = (rawShakeId > 0u) ? rawShakeId : 65u;
+    float baseAmp = (rawShakeId >= 65u) ? 12.0f : ((rawShakeId >= 60u) ? 9.5f : 8.0f);
+    float finalAmp = std::clamp(baseAmp * (static_cast<float>(intensPct) / 100.0f) * eventMult, 2.5f, 36.0f);
+    uint32 finalDur = std::clamp<uint32>(static_cast<uint32>(std::round(static_cast<float>(durMs) * std::clamp(eventMult, 0.7f, 1.35f))), 300u, 5000u);
+
+    // Layer 1: Native WoW 3.3.5a SMSG_CAMERA_SHAKE pulses (felt even without the companion addon)
+    auto sendNativeShake = [](Player* target, uint32 sid)
+    {
+        if (!target || !target->IsInWorld() || !target->GetSession())
+            return;
+        WorldPacket data(SMSG_CAMERA_SHAKE, 8);
+        data << uint32(sid) << uint32(0);
+        target->GetSession()->SendPacket(&data);
+    };
+    sendNativeShake(player, dbcId);
+    for (uint32 i = 1u; i < pulses; ++i)
+    {
+        uint32 delay = i * 350u;
+        player->m_Events.AddEvent(new ObjCallbackEvent([player, dbcId, sendNativeShake]()
+        {
+            sendNativeShake(player, dbcId);
+        }), player->m_Events.CalculateTime(delay));
+    }
+
+    // Layer 2: Smooth damped WorldFrame Camera Shake in GlobalScalingObjectivesUI (zero bots)
+    if (IsAddonSubscriber(player))
+    {
+        std::ostringstream oss;
+        oss << "SHAKE|" << std::fixed << std::setprecision(1) << finalAmp
+            << "|" << finalDur << "|28|" << static_cast<uint32>(eventBit);
+        SendAddonPacket(player, oss.str());
+    }
+}
+
+static void TriggerBossCameraShakeForNearby(Creature* source, Map* map, uint32 rawShakeId, uint8 tier, uint8 eventBit, float eventMult)
+{
+    if (!source || !map || !source->IsInWorld())
+        return;
+
+    bool sEnable = true, allT3 = true;
+    uint32 eventsMask = 7u;
+    {
+        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+        sEnable    = ObjConfig::Enable && ObjConfig::BountyShakeEnable;
+        eventsMask = ObjConfig::BountyShakeEvents;
+        allT3      = ObjConfig::BountyShakeAllT3;
+    }
+    if (!sEnable || ((eventsMask & eventBit) == 0u))
+        return;
+
+    uint32 effShakeId = rawShakeId;
+    if (effShakeId == 0u)
+    {
+        if (allT3 && tier >= 3u)
+            effShakeId = 65u;
+        else
+            return;
+    }
+
+    auto const& players = map->GetPlayers();
+    for (auto itr = players.begin(); itr != players.end(); ++itr)
+    {
+        Player* p = itr->GetSource();
+        if (!p || !p->IsInWorld() || !p->GetSession() || IsLikelyBotPlayer(p))
+            continue;
+        if (!source->IsWithinDistInMap(p, 100.0f))
+            continue;
+        TriggerPlayerCameraShake(p, effShakeId, eventBit, eventMult);
+    }
+}
+
+//==================================================================================================
 // Bounty Cleanup, Despawn & Carrier Restoration (Zero Leftovers)
 //==================================================================================================
 
@@ -3014,6 +3410,7 @@ static void ReleaseBountyRef(ObjectGuid const& creatureGuid, Map* map, bool yell
         bool yelled = false;
         for (ObjectGuid const& bg : bossesToDespawn)
         {
+            FadeOutBossWeatherForNearby(map, bg.GetRawValue());
             if (Creature* c = map->GetCreature(bg))
             {
                 if (c->IsInWorld())
@@ -3098,6 +3495,9 @@ public:
         uint32 origDisplay = 0;
         uint64 councilGroupId = 0;
         uint8 councilSlotIndex = 0;
+        uint32 shakeId = 0;
+        uint8 bossTier = 1;
+        bool weatherActive = false;
 
         {
             std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
@@ -3111,6 +3511,9 @@ public:
             origDisplay      = it->second.OriginalDisplayId;
             councilGroupId   = it->second.CouncilGroupId;
             councilSlotIndex = it->second.CouncilSlotIndex;
+            shakeId          = it->second.CameraShake;
+            bossTier         = it->second.Tier;
+            weatherActive    = it->second.WeatherActive;
         }
 
         if (_timers.size() != spells.size())
@@ -3132,6 +3535,16 @@ public:
                 _timers[i].FiredOnce = false;
                 _timers[i].CooldownMs = (spells[i].IntervalMs > 0) ? (spells[i].IntervalMs / 2 + staggerMs) : 0;
             }
+            if (weatherActive)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                    auto it = ObjConfig::ActiveBounties.find(_guid);
+                    if (it != ObjConfig::ActiveBounties.end())
+                        it->second.WeatherActive = false;
+                }
+                FadeOutBossWeatherForNearby(_creature->FindMap(), _guid);
+            }
             if (phase50Done && _creature->GetHealthPct() >= 98.0f)
             {
                 if (origDisplay > 0 && _creature->GetDisplayId() != origDisplay)
@@ -3149,8 +3562,8 @@ public:
         if (Map* cMap = _creature->FindMap())
             TickActiveBountyAffixMechanics(_creature, cMap);
 
-        // Phase 50% transition (Morph + Yell + Roar)
-        if (!phase50Done && _creature->GetHealthPct() <= 50.0f && (phase50Model > 0 || !phase50Yell.empty()))
+        // Phase 50% transition (Morph + Yell + Roar + Epic Phase Camera Shake)
+        if (!phase50Done && _creature->GetHealthPct() <= 50.0f && (phase50Model > 0 || !phase50Yell.empty() || shakeId > 0 || bossTier >= 3u))
         {
             {
                 std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
@@ -3165,7 +3578,9 @@ public:
             }
             if (!phase50Yell.empty())
                 _creature->Yell(phase50Yell, LANG_UNIVERSAL);
-            _creature->HandleEmoteCommand(15);
+            if (phase50Model > 0 || !phase50Yell.empty())
+                _creature->HandleEmoteCommand(15);
+            TriggerBossCameraShakeForNearby(_creature, _creature->FindMap(), shakeId, bossTier, 4u, 1.15f);
         }
 
         for (size_t i = 0; i < spells.size(); ++i)
@@ -3459,13 +3874,16 @@ static void EnsureDailyContractsInitialized(Player* player, bool forceReroll)
     }
 }
 
-static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std::string const& title, uint32 baseGold, uint32 baseEmblems, uint8 statBucket, float extraRewardMult = 1.0f, uint8 bountyTier = 0)
+static thread_local bool s_inObjectiveAwardXP = false;
+
+static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std::string const& title, uint32 baseGold, uint32 baseEmblems, uint8 statBucket, float extraRewardMult = 1.0f, uint8 bountyTier = 0, uint32 xpPct = 100u)
 {
     if (!player || !player->IsInWorld() || IsLikelyBotPlayer(player))
         return;
 
     bool announce = true, xpOn = true, streakOn = true;
     uint32 emblemItemId = 0, streakBonusPct = 10, streakMax = 5;
+    uint32 xpBuffPctCfg = 15, xpBuffDurSecCfg = 600;
     uint32 customItemId = 0, customItemCount = 1, customItemChance = 100, customItemMode = 0, customItemScope = 0;
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
@@ -3480,8 +3898,13 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
         customItemScope  = ObjConfig::CustomRewardItemScope;
         streakBonusPct   = ObjConfig::StreakBonusPct;
         streakMax        = ObjConfig::StreakMax;
+        xpBuffPctCfg     = ObjConfig::XpBuffPct;
+        xpBuffDurSecCfg  = ObjConfig::XpBuffDurationSec;
     }
 
+    uint32 maxLevel = std::max<uint32>(1u, sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL));
+    bool belowMaxLvl = (player->GetLevel() < maxLevel);
+    bool grantedXpBuff = false;
     uint32 newStreak = 0;
     {
         std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
@@ -3494,6 +3917,12 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
         else if (statBucket == 2) ++st.TotalBountiesDone;
         else if (statBucket == 3) ++st.TotalInstancesDone;
         else if (statBucket == 4) ++st.TotalDailiesDone;
+        if (xpOn && belowMaxLvl && xpBuffPctCfg > 0u && xpBuffDurSecCfg > 0u)
+        {
+            st.XpBuffPct      = xpBuffPctCfg;
+            st.XpBuffExpireMs = GetSteadyNowMs() + static_cast<uint64>(xpBuffDurSecCfg) * 1000ULL;
+            grantedXpBuff     = true;
+        }
     }
 
     float streakMult = (streakOn && newStreak > 0)
@@ -3501,9 +3930,8 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
         : 1.0f;
     float totalMult = streakMult * std::max(1.0f, extraRewardMult);
 
-    uint32 maxLevel = std::max<uint32>(1u, sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL));
     float goldLevelMult = 1.0f;
-    if (player->GetLevel() < maxLevel)
+    if (belowMaxLvl)
     {
         float lvlRatio = static_cast<float>(player->GetLevel()) / static_cast<float>(maxLevel);
         goldLevelMult = lvlRatio * lvlRatio;
@@ -3516,7 +3944,7 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
         player->ModifyMoney(static_cast<int32>(finalGold * 10000u));
 
     uint32 awardedXP = 0;
-    if (xpOn && player->GetLevel() < maxLevel)
+    if (xpOn && belowMaxLvl && xpPct > 0u)
     {
         if (QuestXPEntry const* xpEntry = sQuestXPStore.LookupEntry(player->GetLevel()))
         {
@@ -3524,9 +3952,14 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
             uint32 baseXp = xpEntry->Exp[diffIdx];
             if (baseXp > 0)
             {
-                awardedXP = static_cast<uint32>(std::round(static_cast<float>(baseXp) * sWorld->getRate(RATE_XP_QUEST) * totalMult));
+                float objXpMult = static_cast<float>(xpPct) / 100.0f;
+                awardedXP = static_cast<uint32>(std::round(static_cast<float>(baseXp) * sWorld->getRate(RATE_XP_QUEST) * totalMult * objXpMult));
                 if (awardedXP > 0)
+                {
+                    s_inObjectiveAwardXP = true;
                     player->GiveXP(awardedXP, nullptr);
+                    s_inObjectiveAwardXP = false;
+                }
             }
         }
     }
@@ -3585,7 +4018,8 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
         if (awardedXP > 0)        msg << "+" << awardedXP << " XP ";
         if (awardedEmblems > 0)   msg << "+" << awardedEmblems << " [" << (awardedCurrencyName.empty() ? "Emblem" : awardedCurrencyName) << "] ";
         if (awardedCustomQty > 0) msg << "+" << awardedCustomQty << " [" << awardedCustomName << "] ";
-        if (streakOn && newStreak > 0) msg << "(Streak x" << newStreak << ")";
+        if (streakOn && newStreak > 0) msg << "(Streak x" << newStreak << ") ";
+        if (grantedXpBuff) msg << "|cffcc88ff[XP Buff +" << xpBuffPctCfg << "% / " << (xpBuffDurSecCfg / 60u) << "m]|r";
         ChatHandler(player->GetSession()).PSendSysMessage("{}", msg.str());
     }
 
@@ -3605,13 +4039,14 @@ static void AdvanceDailyContracts(Player* player, uint8 eventKind, uint32 creatu
         return;
 
     bool modOn = false, dailyOn = false;
-    uint32 dailyGold = 50, dailyEmb = 2;
+    uint32 dailyGold = 50, dailyEmb = 2, dailyXp = 125;
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
         modOn     = ObjConfig::Enable;
         dailyOn   = ObjConfig::DailyEnable;
         dailyGold = ObjConfig::DailyGold;
         dailyEmb  = ObjConfig::DailyEmblems;
+        dailyXp   = ObjConfig::DailyXpPct;
     }
 
     if (!modOn || !dailyOn)
@@ -3639,7 +4074,7 @@ static void AdvanceDailyContracts(Player* player, uint8 eventKind, uint32 creatu
     }
 
     for (std::string const& t : newlyCompleted)
-        AwardObjectiveCompletion(player, "Daily Contract", t, dailyGold, dailyEmb, 4);
+        AwardObjectiveCompletion(player, "Daily Contract", t, dailyGold, dailyEmb, 4, 1.0f, 0, dailyXp);
 }
 
 //==================================================================================================
@@ -4749,7 +5184,7 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
         for (size_t i = 0; i < spawnedBosses.size(); ++i)
         {
             auto const& sb = spawnedBosses[i];
-            bool needEvt = !sb.Def.Spells.empty() || sb.Def.Phase50Model > 0 || !sb.Def.YellPhase50.empty() || (i == 0 && assignedAffixes != 0);
+            bool needEvt = !sb.Def.Spells.empty() || sb.Def.Phase50Model > 0 || !sb.Def.YellPhase50.empty() || sb.Def.WeatherType > 0 || sb.Def.CameraShake > 0 || targetTier >= 3u || (i == 0 && assignedAffixes != 0);
             if (needEvt)
             {
                 std::vector<BountySpellTimer> initTimers(sb.Def.Spells.size());
@@ -4761,6 +5196,8 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
 
         if (!preset.YellSpawn.empty())
             leadBoss->Yell(preset.YellSpawn, LANG_UNIVERSAL);
+
+        TriggerBossCameraShakeForNearby(leadBoss, map, preset.CameraShake, targetTier, 1u, 0.75f);
 
         std::string afxStr = FormatBountyAffixNames(assignedAffixes);
         std::string councilMsg;
@@ -5925,6 +6362,20 @@ void Global_Scaling_Objectives_WorldScript::OnAfterConfigLoad(bool reload)
         ObjConfig::BountyCouncilSpellPacingMs = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.CouncilSpellPacingMs", 2800u), 0u, 15000u);
         ObjConfig::BountyBossDispelImmune     = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.BossDispelImmune", false);
 
+        ObjConfig::BountyWeatherEnable        = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.Weather.Enable", true);
+        ObjConfig::BountyWeatherFadeInSec     = std::min<uint32>(30u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Weather.FadeInSec", 6u));
+        ObjConfig::BountyWeatherFadeOutSec    = std::min<uint32>(30u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Weather.FadeOutSec", 8u));
+        ObjConfig::BountyWeatherSteps         = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Weather.Steps", 5u), 1u, 12u);
+        ObjConfig::BountyWeatherIntensityPct  = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Weather.IntensityPct", 100u), 20u, 150u);
+        ObjConfig::BountyWeatherRadius        = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Weather.Radius", 120u), 40u, 250u);
+
+        ObjConfig::BountyShakeEnable          = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.CameraShake.Enable", true);
+        ObjConfig::BountyShakeIntensityPct    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.CameraShake.IntensityPct", 100u), 10u, 300u);
+        ObjConfig::BountyShakeDurationMs      = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.CameraShake.DurationMs", 1200u), 300u, 5000u);
+        ObjConfig::BountyShakePulses          = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.CameraShake.Pulses", 2u), 1u, 5u);
+        ObjConfig::BountyShakeEvents          = std::min<uint32>(15u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.CameraShake.Events", 7u));
+        ObjConfig::BountyShakeAllT3           = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.CameraShake.AllT3", true);
+
         ObjConfig::TierWeight[1]              = std::min<uint32>(1000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier1.Weight", 55u));
         ObjConfig::TierWeight[2]              = std::min<uint32>(1000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier2.Weight", 30u));
         ObjConfig::TierWeight[3]              = std::min<uint32>(1000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Tier3.Weight", 15u));
@@ -6035,6 +6486,18 @@ void Global_Scaling_Objectives_WorldScript::OnAfterConfigLoad(bool reload)
         ObjConfig::RaidEmblems                = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Raid.Emblems", 5u));
         ObjConfig::DailyGold                  = std::min<uint32>(10000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Daily.Gold", 50u));
         ObjConfig::DailyEmblems               = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Daily.Emblems", 2u));
+
+        ObjConfig::ZoneXpPct                  = std::min<uint32>(1000u,  sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Zone.XPPct", 100u));
+        ObjConfig::TierXpPct[1]               = std::min<uint32>(1000u,  sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Bounty.Tier1.XPPct", 100u));
+        ObjConfig::TierXpPct[2]               = std::min<uint32>(1000u,  sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Bounty.Tier2.XPPct", 150u));
+        ObjConfig::TierXpPct[3]               = std::min<uint32>(1000u,  sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Bounty.Tier3.XPPct", 225u));
+        ObjConfig::DungeonXpPct               = std::min<uint32>(1000u,  sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Dungeon.XPPct", 150u));
+        ObjConfig::RaidXpPct                  = std::min<uint32>(1000u,  sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Raid.XPPct", 250u));
+        ObjConfig::DailyXpPct                 = std::min<uint32>(1000u,  sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Daily.XPPct", 125u));
+        ObjConfig::KillStreakXpPct            = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.XP.KillStreakPct", 5u));
+        ObjConfig::BountyKillXpPct            = std::min<uint32>(500u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.XP.BountyKillPct", 50u));
+        ObjConfig::XpBuffPct                  = std::min<uint32>(200u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.XP.BuffPct", 15u));
+        ObjConfig::XpBuffDurationSec          = std::min<uint32>(3600u,  sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.XP.BuffDurSec", 600u));
 
         ObjConfig::StreakEnable               = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Streak.Enable", true);
         ObjConfig::StreakBonusPct             = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Streak.BonusPct", 10u), 0u, 100u);
@@ -6152,6 +6615,7 @@ void Global_Scaling_Objectives_UnitScript::OnUnitEnterCombat(Unit* unit, Unit* v
 
     // Check if this creature is an active Bounty / Council member
     bool isBounty = false;
+    uint8 bossTier = 1;
     uint32 soundId = 0, shakeId = 0, weatherType = 0;
     float weatherGrade = 0.0f;
     std::string yellAggro;
@@ -6164,10 +6628,13 @@ void Global_Scaling_Objectives_UnitScript::OnUnitEnterCombat(Unit* unit, Unit* v
         if (it != ObjConfig::ActiveBounties.end())
         {
             isBounty     = true;
+            bossTier     = it->second.Tier;
             soundId      = it->second.AggroSound;
             shakeId      = it->second.CameraShake;
             weatherType  = it->second.WeatherType;
             weatherGrade = it->second.WeatherGrade;
+            if (weatherType > 0)
+                it->second.WeatherActive = true;
             yellAggro    = it->second.YellAggro;
             escorts      = it->second.EscortGuids;
 
@@ -6209,27 +6676,22 @@ void Global_Scaling_Objectives_UnitScript::OnUnitEnterCombat(Unit* unit, Unit* v
                     esc->AI()->AttackStart(victim);
     }
 
-    if (shakeId > 0 || weatherType > 0)
+    TriggerBossCameraShakeForNearby(creature, map, shakeId, bossTier, 2u, 1.0f);
+
+    if (weatherType > 0)
     {
+        float wRadius = 120.0f;
+        {
+            std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+            wRadius = static_cast<float>(ObjConfig::BountyWeatherRadius);
+        }
         auto const& players = map->GetPlayers();
         for (auto itr = players.begin(); itr != players.end(); ++itr)
         {
             Player* p = itr->GetSource();
-            if (!p || !p->GetSession() || IsLikelyBotPlayer(p) || !creature->IsWithinDistInMap(p, 100.0f))
+            if (!p || !p->GetSession() || IsLikelyBotPlayer(p) || !creature->IsWithinDistInMap(p, wRadius))
                 continue;
-
-            if (shakeId > 0)
-            {
-                WorldPacket data(SMSG_CAMERA_SHAKE, 8);
-                data << uint32(shakeId) << uint32(0);
-                p->GetSession()->SendPacket(&data);
-            }
-            if (weatherType > 0)
-            {
-                WorldPacket data(SMSG_WEATHER, 9);
-                data << uint32(weatherType) << float(weatherGrade) << uint8(0);
-                p->GetSession()->SendPacket(&data);
-            }
+            StartPlayerWeatherFadeIn(p, weatherType, weatherGrade, raw);
         }
     }
 }
@@ -6362,6 +6824,8 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
     bool wasBounty = false;
     uint8 killedTier = 1;
     uint8 killedAffixMask = 0;
+    uint32 killedShakeId = 0;
+    bool killedHadWeather = false;
     uint64 councilId = 0;
     bool councilShared = false;
     std::string deathYell;
@@ -6382,6 +6846,8 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
             killedTier         = it->second.Tier;
             killedAffixMask    = it->second.AffixMask;
             killedPresetId     = it->second.PresetId;
+            killedShakeId      = it->second.CameraShake;
+            killedHadWeather   = it->second.WeatherActive || (it->second.WeatherType > 0);
             deathYell          = it->second.YellDeath;
             donorLoot          = std::move(it->second.DonorLoot);
             bonusItems         = std::move(it->second.BonusItems);
@@ -6426,8 +6892,14 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
         }
     }
 
-    if (wasBounty && !deathYell.empty())
-        killed->Yell(deathYell, LANG_UNIVERSAL);
+    if (wasBounty)
+    {
+        if (!deathYell.empty())
+            killed->Yell(deathYell, LANG_UNIVERSAL);
+        if (killedHadWeather)
+            FadeOutBossWeatherForNearby(map, killedGuidRaw);
+        TriggerBossCameraShakeForNearby(killed, map, killedShakeId, killedTier, 8u, 0.85f);
+    }
 
     // If SharedHealth council died via GM .die (bypassing OnDamage), finish remaining partners cleanly
     if (councilId != 0 && councilShared && !s_syncingSharedHp)
@@ -6498,8 +6970,10 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
 
     bool modOn = false, zoneOn = false, bountyOn = false, dunOn = false, raidOn = false, dailyOn = false, autoGen = true;
     uint32 zoneGold = 25, zoneEmb = 1, dunGold = 60, dunEmb = 3, raidGold = 120, raidEmb = 5;
+    uint32 zoneXp = 100, dunXp = 150, raidXp = 250;
     uint32 tierGold[4] = { 0, 35, 65, 120 };
     uint32 tierEmb[4]  = { 0, 1, 3, 5 };
+    uint32 tierXp[4]   = { 0, 100, 150, 225 };
     uint32 afxBonusPct = 25, afxBonusEmb = 1;
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
@@ -6516,7 +6990,10 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
         dunEmb      = ObjConfig::DungeonEmblems;
         raidGold    = ObjConfig::RaidGold;
         raidEmb     = ObjConfig::RaidEmblems;
-        for (int i = 1; i <= 3; ++i) { tierGold[i] = ObjConfig::TierGold[i]; tierEmb[i] = ObjConfig::TierEmblems[i]; }
+        zoneXp      = ObjConfig::ZoneXpPct;
+        dunXp       = ObjConfig::DungeonXpPct;
+        raidXp      = ObjConfig::RaidXpPct;
+        for (int i = 1; i <= 3; ++i) { tierGold[i] = ObjConfig::TierGold[i]; tierEmb[i] = ObjConfig::TierEmblems[i]; tierXp[i] = ObjConfig::TierXpPct[i]; }
         afxBonusPct = ObjConfig::BountyAffixRewardBonusPct;
         afxBonusEmb = ObjConfig::BountyAffixBonusEmblems;
     }
@@ -6596,7 +7073,7 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
 
             if (zoneCompletedNow)
             {
-                AwardObjectiveCompletion(player, "Zone Objective", zoneTitle, zoneGold, zoneEmb, 1);
+                AwardObjectiveCompletion(player, "Zone Objective", zoneTitle, zoneGold, zoneEmb, 1, 1.0f, 0, zoneXp);
                 AdvanceDailyContracts(player, ObjConfig::DAILY_COMPLETE_ZONE);
             }
         }
@@ -6653,7 +7130,7 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
                         labelName += " [" + FormatBountyAffixNames(killedAffixMask) + "]";
 
                     std::string kindLbl = std::string("T") + std::to_string(static_cast<uint32>(tIdx)) + " " + GetTierLabel(tIdx);
-                    AwardObjectiveCompletion(player, kindLbl.c_str(), labelName, tierGold[tIdx], finalEmb, 2, extraMult, tIdx);
+                    AwardObjectiveCompletion(player, kindLbl.c_str(), labelName, tierGold[tIdx], finalEmb, 2, extraMult, tIdx, tierXp[tIdx]);
                     if (IsAddonSubscriber(player))
                     {
                         std::ostringstream bOss;
@@ -6701,7 +7178,7 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
             if (instCompletedNow)
                 AwardObjectiveCompletion(player, wasRaid ? "Raid Objective" : "Dungeon Objective",
                     wasRaid ? "Raid Conquest" : "Dungeon Expedition",
-                    wasRaid ? raidGold : dunGold, wasRaid ? raidEmb : dunEmb, 3);
+                    wasRaid ? raidGold : dunGold, wasRaid ? raidEmb : dunEmb, 3, 1.0f, 0, wasRaid ? raidXp : dunXp);
         }
 
         // 4. Daily Contracts
@@ -7044,6 +7521,7 @@ void Global_Scaling_Objectives_PlayerScript::OnPlayerLogout(Player* player)
         ObjConfig::UnitVenomUntilMs.erase(guid);
         ObjConfig::UnitBurnDot.erase(guid);
         ObjConfig::UnitPoisonDot.erase(guid);
+        ObjConfig::PlayerWeatherStates.erase(guid);
     }
     {
         std::lock_guard<std::mutex> lock(ObjConfig::AddonMutex);
@@ -7057,6 +7535,10 @@ void Global_Scaling_Objectives_PlayerScript::OnPlayerMapChanged(Player* player)
         return;
 
     ClearPlayerBounty(player, false);
+    {
+        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+        ObjConfig::PlayerWeatherStates.erase(player->GetGUID().GetRawValue());
+    }
 
     player->m_Events.AddEvent(new ObjCallbackEvent(
         [player]()
@@ -7092,6 +7574,69 @@ void Global_Scaling_Objectives_PlayerScript::OnPlayerUpdateZone(Player* player, 
         TryStartZoneObjectiveForPlayer(player, false);
 }
 
+void Global_Scaling_Objectives_PlayerScript::OnPlayerGiveXP(Player* player, uint32& amount, Unit* victim, uint8 /*xpSource*/)
+{
+    if (s_inObjectiveAwardXP || !player || amount == 0u || IsLikelyBotPlayer(player))
+        return;
+
+    bool modOn = false, xpOn = false, streakOn = false;
+    uint32 killStreakPct = 0u, bountyKillPct = 0u;
+    {
+        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+        modOn         = ObjConfig::Enable;
+        xpOn          = ObjConfig::RewardXPEnable;
+        streakOn      = ObjConfig::StreakEnable;
+        killStreakPct = ObjConfig::KillStreakXpPct;
+        bountyKillPct = ObjConfig::BountyKillXpPct;
+    }
+
+    if (!modOn || !xpOn)
+        return;
+
+    uint32 totalBonusPct = 0u;
+    uint64 nowMs = GetSteadyNowMs();
+
+    {
+        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+        auto itP = ObjConfig::PlayerStates.find(player->GetGUID().GetRawValue());
+        if (itP != ObjConfig::PlayerStates.end())
+        {
+            auto const& st = itP->second;
+            // 1. Temporary Objectives XP Buff (applies to kills, quests & exploration while active)
+            if (st.XpBuffExpireMs > nowMs && st.XpBuffPct > 0u)
+                totalBonusPct += st.XpBuffPct;
+
+            // 2. Passive Streak Kill XP (+KillStreakXpPct% per active Streak stack on creature kills)
+            if (victim && streakOn && st.Streak > 0u && killStreakPct > 0u)
+                totalBonusPct += st.Streak * killStreakPct;
+        }
+
+        // 3. Bounty & Escort Kill XP Bonus (Escort 0.5x, T1 1x, T2 1.5x, T3 2x of BountyKillXpPct)
+        if (victim && bountyKillPct > 0u && victim->IsCreature())
+        {
+            uint64 vGuid = victim->GetGUID().GetRawValue();
+            auto itB = ObjConfig::ActiveBounties.find(vGuid);
+            if (itB != ObjConfig::ActiveBounties.end())
+            {
+                uint8 t = std::clamp<uint8>(itB->second.Tier, 1u, 3u);
+                if (t == 3u)      totalBonusPct += bountyKillPct * 2u;
+                else if (t == 2u) totalBonusPct += (bountyKillPct * 3u) / 2u;
+                else              totalBonusPct += bountyKillPct;
+            }
+            else if (ObjConfig::EscortToBossGuid.count(vGuid) > 0 || ObjConfig::GuidCarrierEntry.count(vGuid) > 0)
+            {
+                totalBonusPct += std::max<uint32>(1u, bountyKillPct / 2u);
+            }
+        }
+    }
+
+    if (totalBonusPct > 0u)
+    {
+        double boosted = static_cast<double>(amount) * (1.0 + static_cast<double>(totalBonusPct) / 100.0);
+        amount = static_cast<uint32>(std::clamp(std::round(boosted), 1.0, 5000000.0));
+    }
+}
+
 //==================================================================================================
 // CommandScript: .gsobj
 //==================================================================================================
@@ -7120,8 +7665,8 @@ Acore::ChatCommands::ChatCommandTable global_scaling_objectives_commandscript::G
 
 bool global_scaling_objectives_commandscript::HandleInfoCommand(ChatHandler* handler)
 {
-    bool en, zOn, bOn, bAfxOn, dOn, rOn, daOn, stOn, neut, esc, instAllow, cityAllow;
-    uint32 embId, customId, stPct, stMax, bAfxCnt, mode, autoInt;
+    bool en, zOn, bOn, bAfxOn, dOn, rOn, daOn, stOn, neut, esc, instAllow, cityAllow, wOn, shOn, xpOn;
+    uint32 embId, customId, stPct, stMax, bAfxCnt, mode, autoInt, wIn, wOut, shPct, shEv, ksXp, bkXp, bfXp, bfDur;
     size_t presetCount;
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
@@ -7133,6 +7678,12 @@ bool global_scaling_objectives_commandscript::HandleInfoCommand(ChatHandler* han
         esc         = ObjConfig::BountyEscortsEnable;
         instAllow   = ObjConfig::BountyAllowInInstances;
         cityAllow   = ObjConfig::BountyAllowInCities;
+        wOn         = ObjConfig::BountyWeatherEnable;
+        wIn         = ObjConfig::BountyWeatherFadeInSec;
+        wOut        = ObjConfig::BountyWeatherFadeOutSec;
+        shOn        = ObjConfig::BountyShakeEnable;
+        shPct       = ObjConfig::BountyShakeIntensityPct;
+        shEv        = ObjConfig::BountyShakeEvents;
         autoInt     = ObjConfig::BountyAutoSpawnIntervalSec;
         bAfxOn      = ObjConfig::BountyAffixesEnable;
         bAfxCnt     = ObjConfig::BountyAffixesCount;
@@ -7144,6 +7695,11 @@ bool global_scaling_objectives_commandscript::HandleInfoCommand(ChatHandler* han
         stOn        = ObjConfig::StreakEnable;
         stPct       = ObjConfig::StreakBonusPct;
         stMax       = ObjConfig::StreakMax;
+        xpOn        = ObjConfig::RewardXPEnable;
+        ksXp        = ObjConfig::KillStreakXpPct;
+        bkXp        = ObjConfig::BountyKillXpPct;
+        bfXp        = ObjConfig::XpBuffPct;
+        bfDur       = ObjConfig::XpBuffDurationSec;
         presetCount = ObjConfig::Presets.size();
     }
 
@@ -7155,8 +7711,12 @@ bool global_scaling_objectives_commandscript::HandleInfoCommand(ChatHandler* han
     handler->PSendSysMessage("Bounties -> Presets: {} | Neutral: {} | Escorts: {} | InCities: {} | InInstances: {} | Affixes: {} (x{}) | AutoSpawn: {}s",
         presetCount, neut ? "YES" : "NO", esc ? "YES" : "NO", cityAllow ? "YES" : "NO", instAllow ? "YES" : "NO",
         bAfxOn ? "ON" : "OFF", bAfxCnt, autoInt);
+    handler->PSendSysMessage("Atmosphere -> Weather: {} (In {}s / Out {}s) | CamShake: {} ({}%, Events mask {})",
+        wOn ? "ON" : "OFF", wIn, wOut, shOn ? "ON" : "OFF", shPct, shEv);
     handler->PSendSysMessage("Rewards -> Emblem ItemID: {} | Custom ItemID: {} | Streak Bonus: {} (+{}% per stack, max {})",
         embId, customId, stOn ? "ON" : "OFF", stPct, stMax);
+    handler->PSendSysMessage("XP Bonus -> {} | KillStreak: +{}%/stack | BountyKill: +{}% (T1-T3 1x-2x) | ObjBuff: +{}% ({}s)",
+        xpOn ? "ON" : "OFF", ksXp, bkXp, bfXp, bfDur);
     return true;
 }
 
@@ -7346,18 +7906,58 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
     if (!keyArg)
     {
         handler->PSendSysMessage("Usage: .gsobj set <key> [value]");
-        handler->PSendSysMessage("Toggles: zone, bounty, bountyaffix, tempsummon, neutral, escorts, incities, ininstances, bossdispelimmune, dungeon, raid, daily, autogen, chat, xp, streak");
+        handler->PSendSysMessage("Toggles: zone, bounty, bountyaffix, tempsummon, neutral, escorts, incities, ininstances, bossdispelimmune, weather, shake, shaket3, dungeon, raid, daily, autogen, chat, xp, streak");
+        handler->PSendSysMessage("Atmosphere FX: weatherin, weatherout, weathersteps, weatherpct, weatherrad, shakepct, shakedur, shakepulses, shakeevents, testshake [pct], testweather [1|2|3|86|0]");
         handler->PSendSysMessage("Bounty/Tiers: bountyrad, maxhitpct, councilpacing, bountyaffixcount, affixpool, autospawnsec, autospawnchance, t1weight..t3weight, t1dur..t3dur, t1rank..t3rank, t1escrank..t3escrank");
         handler->PSendSysMessage("Affix Tuning: dispelreapply, thornred, thornrefl, thorncap, shadowdur, shadowcd, shadowred, shadowrefl, shadowcap, shadowlash, frostpulse, frostslow, frostslowdur");
         handler->PSendSysMessage("Affix Tuning 2: stormcharges, stormdmg, stormrad, stormkb, stormreapply, venomsplash, venomdot, venomstacks, venomdur, venomarmor, venomarmordur");
         handler->PSendSysMessage("Affix Tuning 3: flamenova, flameburn, flameburndur, arcanedmg, arcanerad, arcanemana, arcanemanadur, tidecd, tidedur, tidehp, tidepulse, tideheal, tiderad");
         handler->PSendSysMessage("Goals/Rewards: zonekills, zoneelites, duntrash, dunboss, raidboss, dailycount, emblemid, itemid, itemcount, itemchance, itemmode, itemscope, zonegold, zoneemb, t1gold, t1emb, t2gold, t2emb, t3gold, t3emb, dungold, dunemb, raidgold, raidemb, dailygold, dailyemb, bountyaffixpct, bountyaffixemb, streakpct, streakmax");
+        handler->PSendSysMessage("XP Bonuses: zonexp, t1xp, t2xp, t3xp, dunxp, raidxp, dailyxp (0-1000%), killstreakxp (0-100%), bountykillxp (0-500%), xpbuffpct (0-200%), xpbuffdur (0-3600s)");
         return true;
     }
 
     std::string key = ToLowerCopy(TrimCopy(*keyArg));
     std::string valStr = valArg ? TrimCopy(*valArg) : "";
     std::string valLow = ToLowerCopy(valStr);
+
+    // Instant live FX test commands (no boss spawn required)
+    if (key == "testshake")
+    {
+        Player* p = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr;
+        if (!p) return false;
+        float mult = 1.0f;
+        if (!valStr.empty()) { try { mult = std::clamp(std::stof(valStr) / 100.0f, 0.2f, 3.0f); } catch (...) {} }
+        TriggerPlayerCameraShake(p, 65u, 2u, mult);
+        handler->PSendSysMessage("|cff33ccff[Objectives]|r Triggered test Camera Shake (x{:.2f}).", mult);
+        return true;
+    }
+    if (key == "testweather")
+    {
+        Player* p = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr;
+        if (!p) return false;
+        uint32 wType = 1u;
+        if (!valStr.empty())
+        {
+            if (valLow == "clear" || valLow == "off" || valLow == "0") wType = 0u;
+            else if (valLow == "rain") wType = 1u;
+            else if (valLow == "snow") wType = 2u;
+            else if (valLow == "sand" || valLow == "sandstorm") wType = 3u;
+            else if (valLow == "thunder" || valLow == "thunders") wType = 86u;
+            else { try { wType = static_cast<uint32>(std::stoul(valStr)); } catch (...) { wType = 1u; } }
+        }
+        if (wType == 0u)
+        {
+            StartPlayerWeatherFadeOut(p, 0);
+            handler->PSendSysMessage("|cff33ccff[Objectives]|r Smoothly fading weather back to clear sky...");
+        }
+        else
+        {
+            StartPlayerWeatherFadeIn(p, wType, 0.85f, 0);
+            handler->PSendSysMessage("|cff33ccff[Objectives]|r Smoothly fading in test weather type {} (use '.gsobj set testweather 0' to fade out).", wType);
+        }
+        return true;
+    }
 
     auto parseBool = [&](bool cur, bool& out) -> bool
     {
@@ -7424,105 +8024,179 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
             return true;
         };
 
+        struct BoolOpt  { char const* Key; bool* Field; char const* Label; };
+        struct UIntOpt  { char const* Key; uint32* Field; uint32 MinV; uint32 MaxV; char const* Label; };
+        struct FloatOpt { char const* Key; float* Field; float MinV; float MaxV; char const* Label; };
+
+        static const BoolOpt boolOpts[] = {
+            { "zone",             &ObjConfig::ZoneEnable,                 "Zone Objectives" },
+            { "bounty",           &ObjConfig::BountyEnable,               "Bounty Hunts" },
+            { "bountyaffix",      &ObjConfig::BountyAffixesEnable,        "Bounty Affixes" },
+            { "neutral",          &ObjConfig::BountyNeutralUntilAttacked, "Bounty.NeutralUntilAttacked" },
+            { "escorts",          &ObjConfig::BountyEscortsEnable,        "Bounty.Escorts" },
+            { "incities",         &ObjConfig::BountyAllowInCities,        "Bounty.AllowInCities" },
+            { "ininstances",      &ObjConfig::BountyAllowInInstances,     "Bounty.AllowInInstances" },
+            { "bossdispelimmune", &ObjConfig::BountyBossDispelImmune,     "Bounty.BossDispelImmune" },
+            { "weather",          &ObjConfig::BountyWeatherEnable,        "Bounty.Weather.Enable" },
+            { "shake",            &ObjConfig::BountyShakeEnable,          "Bounty.CameraShake.Enable" },
+            { "shaket3",          &ObjConfig::BountyShakeAllT3,           "Bounty.CameraShake.AllT3" },
+            { "dungeon",          &ObjConfig::DungeonEnable,              "Dungeon Objectives" },
+            { "raid",             &ObjConfig::RaidEnable,                 "Raid Objectives" },
+            { "daily",            &ObjConfig::DailyEnable,                "Daily Contracts" },
+            { "autogen",          &ObjConfig::AutoGenerateOnEnter,        "AutoGenerateOnEnter" },
+            { "chat",             &ObjConfig::AnnounceChat,               "AnnounceChat" },
+            { "xp",               &ObjConfig::RewardXPEnable,             "RewardXP" },
+            { "streak",           &ObjConfig::StreakEnable,               "Streak Bonus" },
+        };
+
+        static const UIntOpt uintOpts[] = {
+            { "weatherin",        &ObjConfig::BountyWeatherFadeInSec,             0u,    30u,     "Bounty.Weather.FadeInSec" },
+            { "weatherout",       &ObjConfig::BountyWeatherFadeOutSec,            0u,    30u,     "Bounty.Weather.FadeOutSec" },
+            { "weathersteps",     &ObjConfig::BountyWeatherSteps,                 1u,    12u,     "Bounty.Weather.Steps" },
+            { "weatherpct",       &ObjConfig::BountyWeatherIntensityPct,          20u,   150u,    "Bounty.Weather.IntensityPct" },
+            { "weatherrad",       &ObjConfig::BountyWeatherRadius,                40u,   250u,    "Bounty.Weather.Radius" },
+            { "shakepct",         &ObjConfig::BountyShakeIntensityPct,            10u,   300u,    "Bounty.CameraShake.IntensityPct" },
+            { "shakedur",         &ObjConfig::BountyShakeDurationMs,              300u,  5000u,   "Bounty.CameraShake.DurationMs" },
+            { "shakepulses",      &ObjConfig::BountyShakePulses,                  1u,    5u,      "Bounty.CameraShake.Pulses" },
+            { "shakeevents",      &ObjConfig::BountyShakeEvents,                  0u,    15u,     "Bounty.CameraShake.Events" },
+            { "zonekills",        &ObjConfig::ZoneKillCount,                      1u,    100u,    "Zone.KillCount" },
+            { "zoneelites",       &ObjConfig::ZoneEliteCount,                     1u,    50u,     "Zone.EliteCount" },
+            { "bountyrad",        &ObjConfig::BountyScanRadius,                   50u,   500u,    "Bounty.ScanRadius" },
+            { "maxhitpct",        &ObjConfig::BountyMaxHitPctHP,                  0u,    100u,    "Bounty.MaxHitPctHP" },
+            { "councilpacing",    &ObjConfig::BountyCouncilSpellPacingMs,         0u,    15000u,  "Bounty.CouncilSpellPacingMs" },
+            { "bountyaffixcount", &ObjConfig::BountyAffixesCount,                 0u,    2u,      "Bounty.Affixes.Count" },
+            { "dispelreapply",    &ObjConfig::AffixDispelReapplyDelayMs,          0u,    120000u, "Affixes.DispelReapplyDelayMs" },
+            { "thornred",         &ObjConfig::AffixThornguardDamageRedPct,        0u,    50u,     "Thornguard.DamageRedPct" },
+            { "thornrefl",        &ObjConfig::AffixThornguardReflectPct,          0u,    100u,    "Thornguard.ReflectPct" },
+            { "thorncap",         &ObjConfig::AffixThornguardReflectCapPctHP,     0u,    50u,     "Thornguard.ReflectCapPctHP" },
+            { "shadowdur",        &ObjConfig::AffixShadowveilDurationMs,          500u,  30000u,  "Shadowveil.DurationMs" },
+            { "shadowcd",         &ObjConfig::AffixShadowveilCooldownMs,          1500u, 60000u,  "Shadowveil.CooldownMs" },
+            { "shadowred",        &ObjConfig::AffixShadowveilDamageRedPct,        0u,    80u,     "Shadowveil.DamageRedPct" },
+            { "shadowrefl",       &ObjConfig::AffixShadowveilSpellReflectPct,     0u,    100u,    "Shadowveil.SpellReflectPct" },
+            { "shadowcap",        &ObjConfig::AffixShadowveilReflectCapPctHP,     0u,    50u,     "Shadowveil.ReflectCapPctHP" },
+            { "frostslow",        &ObjConfig::AffixFrostbornCastSlowPct,          0u,    90u,     "Frostborn.CastSlowPct" },
+            { "frostslowdur",     &ObjConfig::AffixFrostbornCastSlowDurationMs,   0u,    30000u,  "Frostborn.CastSlowDurationMs" },
+            { "stormcharges",     &ObjConfig::AffixStormcallerCharges,            1u,    20u,     "Stormcaller.Charges" },
+            { "stormreapply",     &ObjConfig::AffixStormcallerReapplyDelayMs,     0u,    120000u, "Stormcaller.ReapplyDelayMs" },
+            { "venomstacks",      &ObjConfig::AffixVenomousMaxStacks,             0u,    15u,     "Venomous.MaxStacks" },
+            { "venomdur",         &ObjConfig::AffixVenomousPoisonDurationMs,      0u,    60000u,  "Venomous.PoisonDurationMs" },
+            { "venomarmor",       &ObjConfig::AffixVenomousArmorRedPct,           0u,    80u,     "Venomous.ArmorRedPct" },
+            { "venomarmordur",    &ObjConfig::AffixVenomousArmorRedDurationMs,    0u,    60000u,  "Venomous.ArmorRedDurationMs" },
+            { "flameburndur",     &ObjConfig::AffixFlameboundBurnDurationMs,      0u,    30000u,  "Flamebound.BurnDurationMs" },
+            { "arcanemana",       &ObjConfig::AffixArcaneboundManaCostPct,        0u,    500u,    "Arcanebound.ManaCostPct" },
+            { "arcanemanadur",    &ObjConfig::AffixArcaneboundManaCostDurationMs, 0u,    30000u,  "Arcanebound.ManaCostDurationMs" },
+            { "tidecd",           &ObjConfig::AffixTidecallerTotemCooldownMs,     5000u, 120000u, "Tidecaller.TotemCooldownMs" },
+            { "tidedur",          &ObjConfig::AffixTidecallerTotemDurationMs,     3000u, 60000u,  "Tidecaller.TotemDurationMs" },
+            { "tidehp",           &ObjConfig::AffixTidecallerTotemHpPct,          1u,    100u,    "Tidecaller.TotemHpPct" },
+            { "tidepulse",        &ObjConfig::AffixTidecallerPulseIntervalMs,     1000u, 15000u,  "Tidecaller.PulseIntervalMs" },
+            { "autospawnsec",     &ObjConfig::BountyAutoSpawnIntervalSec,         0u,    86400u,  "Bounty.AutoSpawn.IntervalSec" },
+            { "autospawnchance",  &ObjConfig::BountyAutoSpawnChancePct,           1u,    100u,    "Bounty.AutoSpawn.ChancePct" },
+            { "t1weight",         &ObjConfig::TierWeight[1],                      0u,    1000u,   "Tier1.Weight" },
+            { "t2weight",         &ObjConfig::TierWeight[2],                      0u,    1000u,   "Tier2.Weight" },
+            { "t3weight",         &ObjConfig::TierWeight[3],                      0u,    1000u,   "Tier3.Weight" },
+            { "t1dur",            &ObjConfig::TierDurationSec[1],                 0u,    7200u,   "Tier1.DurationSec" },
+            { "t2dur",            &ObjConfig::TierDurationSec[2],                 0u,    7200u,   "Tier2.DurationSec" },
+            { "t3dur",            &ObjConfig::TierDurationSec[3],                 0u,    7200u,   "Tier3.DurationSec" },
+            { "t1rank",           &ObjConfig::TierRank[1],                        0u,    4u,      "Tier1.Rank" },
+            { "t2rank",           &ObjConfig::TierRank[2],                        0u,    4u,      "Tier2.Rank" },
+            { "t3rank",           &ObjConfig::TierRank[3],                        0u,    4u,      "Tier3.Rank" },
+            { "t1escrank",        &ObjConfig::TierEscortRank[1],                  0u,    4u,      "Tier1.EscortRank" },
+            { "t2escrank",        &ObjConfig::TierEscortRank[2],                  0u,    4u,      "Tier2.EscortRank" },
+            { "t3escrank",        &ObjConfig::TierEscortRank[3],                  0u,    4u,      "Tier3.EscortRank" },
+            { "duntrash",         &ObjConfig::DungeonTrashCount,                  0u,    150u,    "Dungeon.TrashCount" },
+            { "dunboss",          &ObjConfig::DungeonBossCount,                   1u,    20u,     "Dungeon.BossCount" },
+            { "raidboss",         &ObjConfig::RaidBossCount,                      1u,    20u,     "Raid.BossCount" },
+            { "dailycount",       &ObjConfig::DailyCount,                         1u,    3u,      "Daily.Count" },
+            { "emblemid",         &ObjConfig::EmblemItemId,                       0u,    999999u, "Rewards.EmblemItemId" },
+            { "itemid",           &ObjConfig::CustomRewardItemId,                 0u,    999999u, "Rewards.CustomItem.Id" },
+            { "itemcount",        &ObjConfig::CustomRewardItemCount,              0u,    100u,    "Rewards.CustomItem.Count" },
+            { "itemchance",       &ObjConfig::CustomRewardItemChancePct,          1u,    100u,    "Rewards.CustomItem.ChancePct" },
+            { "zonegold",         &ObjConfig::ZoneGold,                           0u,    10000u,  "Zone.Gold" },
+            { "zoneemb",          &ObjConfig::ZoneEmblems,                        0u,    100u,    "Zone.Emblems" },
+            { "t1gold",           &ObjConfig::TierGold[1],                        0u,    10000u,  "Bounty.Tier1.Gold" },
+            { "t1emb",            &ObjConfig::TierEmblems[1],                     0u,    100u,    "Bounty.Tier1.Emblems" },
+            { "t2gold",           &ObjConfig::TierGold[2],                        0u,    10000u,  "Bounty.Tier2.Gold" },
+            { "t2emb",            &ObjConfig::TierEmblems[2],                     0u,    100u,    "Bounty.Tier2.Emblems" },
+            { "t3gold",           &ObjConfig::TierGold[3],                        0u,    10000u,  "Bounty.Tier3.Gold" },
+            { "t3emb",            &ObjConfig::TierEmblems[3],                     0u,    100u,    "Bounty.Tier3.Emblems" },
+            { "dungold",          &ObjConfig::DungeonGold,                        0u,    10000u,  "Dungeon.Gold" },
+            { "dunemb",           &ObjConfig::DungeonEmblems,                     0u,    100u,    "Dungeon.Emblems" },
+            { "raidgold",         &ObjConfig::RaidGold,                           0u,    10000u,  "Raid.Gold" },
+            { "raidemb",          &ObjConfig::RaidEmblems,                        0u,    100u,    "Raid.Emblems" },
+            { "dailygold",        &ObjConfig::DailyGold,                          0u,    10000u,  "Daily.Gold" },
+            { "dailyemb",         &ObjConfig::DailyEmblems,                       0u,    100u,    "Daily.Emblems" },
+            { "bountyaffixpct",   &ObjConfig::BountyAffixRewardBonusPct,          0u,    200u,    "Bounty.Affixes.RewardBonusPct" },
+            { "bountyaffixemb",   &ObjConfig::BountyAffixBonusEmblems,            0u,    20u,     "Bounty.Affixes.BonusEmblems" },
+            { "streakpct",        &ObjConfig::StreakBonusPct,                     0u,    100u,    "Streak.BonusPct" },
+            { "streakmax",        &ObjConfig::StreakMax,                          1u,    20u,     "Streak.Max" },
+            { "zonexp",           &ObjConfig::ZoneXpPct,                          0u,    1000u,   "Rewards.Zone.XPPct" },
+            { "t1xp",             &ObjConfig::TierXpPct[1],                       0u,    1000u,   "Rewards.Bounty.Tier1.XPPct" },
+            { "t2xp",             &ObjConfig::TierXpPct[2],                       0u,    1000u,   "Rewards.Bounty.Tier2.XPPct" },
+            { "t3xp",             &ObjConfig::TierXpPct[3],                       0u,    1000u,   "Rewards.Bounty.Tier3.XPPct" },
+            { "dunxp",            &ObjConfig::DungeonXpPct,                       0u,    1000u,   "Rewards.Dungeon.XPPct" },
+            { "raidxp",           &ObjConfig::RaidXpPct,                          0u,    1000u,   "Rewards.Raid.XPPct" },
+            { "dailyxp",          &ObjConfig::DailyXpPct,                         0u,    1000u,   "Rewards.Daily.XPPct" },
+            { "killstreakxp",     &ObjConfig::KillStreakXpPct,                    0u,    100u,    "Rewards.XP.KillStreakPct" },
+            { "bountykillxp",     &ObjConfig::BountyKillXpPct,                    0u,    500u,    "Rewards.XP.BountyKillPct" },
+            { "xpbuffpct",        &ObjConfig::XpBuffPct,                          0u,    200u,    "Rewards.XP.BuffPct" },
+            { "xpbuffdur",        &ObjConfig::XpBuffDurationSec,                  0u,    3600u,   "Rewards.XP.BuffDurSec" },
+        };
+
+        static const FloatOpt floatOpts[] = {
+            { "shadowlash",  &ObjConfig::AffixShadowveilLashPctHP,        0.0f, 30.0f,  "Shadowveil.LashPctHP" },
+            { "frostpulse",  &ObjConfig::AffixFrostbornPulsePctHP,        0.0f, 30.0f,  "Frostborn.PulsePctHP" },
+            { "stormdmg",    &ObjConfig::AffixStormcallerDischargePctHP,  0.0f, 40.0f,  "Stormcaller.DischargePctHP" },
+            { "stormrad",    &ObjConfig::AffixStormcallerDischargeRadius, 5.0f, 50.0f,  "Stormcaller.DischargeRadius" },
+            { "stormkb",     &ObjConfig::AffixStormcallerKnockbackYards,  0.0f, 50.0f,  "Stormcaller.KnockbackYards" },
+            { "venomsplash", &ObjConfig::AffixVenomousSplashPctHP,        0.0f, 25.0f,  "Venomous.SplashPctHP" },
+            { "venomdot",    &ObjConfig::AffixVenomousPoisonPctPerStack,  0.0f, 15.0f,  "Venomous.PoisonPctPerStack" },
+            { "flamenova",   &ObjConfig::AffixFlameboundNovaPctHP,        0.0f, 30.0f,  "Flamebound.NovaPctHP" },
+            { "flameburn",   &ObjConfig::AffixFlameboundBurnPctPerTick,   0.0f, 20.0f,  "Flamebound.BurnPctPerTick" },
+            { "arcanedmg",   &ObjConfig::AffixArcaneboundExplosionPctHP,  0.0f, 30.0f,  "Arcanebound.ExplosionPctHP" },
+            { "arcanerad",   &ObjConfig::AffixArcaneboundExplosionRadius, 5.0f, 50.0f,  "Arcanebound.ExplosionRadius" },
+            { "tideheal",    &ObjConfig::AffixTidecallerHealPct,          0.1f, 25.0f,  "Tidecaller.HealPct" },
+            { "tiderad",     &ObjConfig::AffixTidecallerHealRadius,       10.0f, 100.0f,"Tidecaller.HealRadius" },
+        };
+
+        bool handled = false;
         bool ok = false;
-        if (key == "zone")                   ok = tBool(ObjConfig::ZoneEnable, "Zone Objectives");
-        else if (key == "bounty")            ok = tBool(ObjConfig::BountyEnable, "Bounty Hunts");
-        else if (key == "bountyaffix")       ok = tBool(ObjConfig::BountyAffixesEnable, "Bounty Affixes");
-        else if (key == "tempsummon")
+
+        for (auto const& o : boolOpts)
+        {
+            if (key == o.Key) { ok = tBool(*o.Field, o.Label); handled = true; break; }
+        }
+        if (!handled)
+        {
+            for (auto const& o : uintOpts)
+            {
+                if (key == o.Key) { ok = sUInt(*o.Field, o.MinV, o.MaxV, o.Label); handled = true; break; }
+            }
+        }
+        if (!handled)
+        {
+            for (auto const& o : floatOpts)
+            {
+                if (key == o.Key) { ok = sFloat(*o.Field, o.MinV, o.MaxV, o.Label); handled = true; break; }
+            }
+        }
+        if (!handled && key == "tempsummon")
         {
             bool cur = (ObjConfig::BountySpawnMode == 1);
             bool nxt = cur;
             if (!parseBool(cur, nxt)) { handler->PSendSysMessage("Expected on/off/toggle."); return false; }
             ObjConfig::BountySpawnMode = nxt ? 1u : 0u;
             msg = std::string("Bounty.SpawnMode is now ") + (nxt ? "TempSummon Nemesis" : "Promote Existing Mob");
-            ok = true;
+            ok = true; handled = true;
         }
-        else if (key == "neutral")           ok = tBool(ObjConfig::BountyNeutralUntilAttacked, "Bounty.NeutralUntilAttacked");
-        else if (key == "escorts")           ok = tBool(ObjConfig::BountyEscortsEnable, "Bounty.Escorts");
-        else if (key == "incities")          ok = tBool(ObjConfig::BountyAllowInCities, "Bounty.AllowInCities");
-        else if (key == "ininstances")       ok = tBool(ObjConfig::BountyAllowInInstances, "Bounty.AllowInInstances");
-        else if (key == "bossdispelimmune")  ok = tBool(ObjConfig::BountyBossDispelImmune, "Bounty.BossDispelImmune");
-        else if (key == "dungeon")           ok = tBool(ObjConfig::DungeonEnable, "Dungeon Objectives");
-        else if (key == "raid")              ok = tBool(ObjConfig::RaidEnable, "Raid Objectives");
-        else if (key == "daily")             ok = tBool(ObjConfig::DailyEnable, "Daily Contracts");
-        else if (key == "autogen")           ok = tBool(ObjConfig::AutoGenerateOnEnter, "AutoGenerateOnEnter");
-        else if (key == "chat")              ok = tBool(ObjConfig::AnnounceChat, "AnnounceChat");
-        else if (key == "xp")                ok = tBool(ObjConfig::RewardXPEnable, "RewardXP");
-        else if (key == "streak")            ok = tBool(ObjConfig::StreakEnable, "Streak Bonus");
-        else if (key == "zonekills")         ok = sUInt(ObjConfig::ZoneKillCount, 1u, 100u, "Zone.KillCount");
-        else if (key == "zoneelites")        ok = sUInt(ObjConfig::ZoneEliteCount, 1u, 50u, "Zone.EliteCount");
-        else if (key == "bountyrad")         ok = sUInt(ObjConfig::BountyScanRadius, 50u, 500u, "Bounty.ScanRadius");
-        else if (key == "maxhitpct")         ok = sUInt(ObjConfig::BountyMaxHitPctHP, 0u, 100u, "Bounty.MaxHitPctHP");
-        else if (key == "councilpacing")     ok = sUInt(ObjConfig::BountyCouncilSpellPacingMs, 0u, 15000u, "Bounty.CouncilSpellPacingMs");
-        else if (key == "bountyaffixcount")  ok = sUInt(ObjConfig::BountyAffixesCount, 0u, 2u, "Bounty.Affixes.Count");
-        else if (key == "affixpool")
+        if (!handled && key == "affixpool")
         {
             if (valStr.empty()) { handler->PSendSysMessage("Usage: .gsobj set affixpool <all|none|flamebound,frostborn,thornguard,stormcaller,shadowveil,venomous,arcanebound,tidecaller>"); return false; }
             ObjConfig::BountyAffixesPoolMask = ParseBountyAffixPool(valStr);
             std::string activeNames = FormatBountyAffixNames(ObjConfig::BountyAffixesPoolMask);
             msg = std::string("Bounty.Affixes.Pool set to ") + (activeNames.empty() ? "NONE" : activeNames);
-            ok = true;
+            ok = true; handled = true;
         }
-        else if (key == "dispelreapply")     ok = sUInt(ObjConfig::AffixDispelReapplyDelayMs, 0u, 120000u, "Affixes.DispelReapplyDelayMs");
-        else if (key == "thornred")          ok = sUInt(ObjConfig::AffixThornguardDamageRedPct, 0u, 50u, "Thornguard.DamageRedPct");
-        else if (key == "thornrefl")         ok = sUInt(ObjConfig::AffixThornguardReflectPct, 0u, 100u, "Thornguard.ReflectPct");
-        else if (key == "thorncap")          ok = sUInt(ObjConfig::AffixThornguardReflectCapPctHP, 0u, 50u, "Thornguard.ReflectCapPctHP");
-        else if (key == "shadowdur")         ok = sUInt(ObjConfig::AffixShadowveilDurationMs, 500u, 30000u, "Shadowveil.DurationMs");
-        else if (key == "shadowcd")          ok = sUInt(ObjConfig::AffixShadowveilCooldownMs, 1500u, 60000u, "Shadowveil.CooldownMs");
-        else if (key == "shadowred")         ok = sUInt(ObjConfig::AffixShadowveilDamageRedPct, 0u, 80u, "Shadowveil.DamageRedPct");
-        else if (key == "shadowrefl")        ok = sUInt(ObjConfig::AffixShadowveilSpellReflectPct, 0u, 100u, "Shadowveil.SpellReflectPct");
-        else if (key == "shadowcap")         ok = sUInt(ObjConfig::AffixShadowveilReflectCapPctHP, 0u, 50u, "Shadowveil.ReflectCapPctHP");
-        else if (key == "shadowlash")        ok = sFloat(ObjConfig::AffixShadowveilLashPctHP, 0.0f, 30.0f, "Shadowveil.LashPctHP");
-        else if (key == "frostpulse")        ok = sFloat(ObjConfig::AffixFrostbornPulsePctHP, 0.0f, 30.0f, "Frostborn.PulsePctHP");
-        else if (key == "frostslow")         ok = sUInt(ObjConfig::AffixFrostbornCastSlowPct, 0u, 90u, "Frostborn.CastSlowPct");
-        else if (key == "frostslowdur")      ok = sUInt(ObjConfig::AffixFrostbornCastSlowDurationMs, 0u, 30000u, "Frostborn.CastSlowDurationMs");
-        else if (key == "stormcharges")      ok = sUInt(ObjConfig::AffixStormcallerCharges, 1u, 20u, "Stormcaller.Charges");
-        else if (key == "stormdmg")          ok = sFloat(ObjConfig::AffixStormcallerDischargePctHP, 0.0f, 40.0f, "Stormcaller.DischargePctHP");
-        else if (key == "stormrad")          ok = sFloat(ObjConfig::AffixStormcallerDischargeRadius, 5.0f, 50.0f, "Stormcaller.DischargeRadius");
-        else if (key == "stormkb")           ok = sFloat(ObjConfig::AffixStormcallerKnockbackYards, 0.0f, 50.0f, "Stormcaller.KnockbackYards");
-        else if (key == "stormreapply")      ok = sUInt(ObjConfig::AffixStormcallerReapplyDelayMs, 0u, 120000u, "Stormcaller.ReapplyDelayMs");
-        else if (key == "venomsplash")       ok = sFloat(ObjConfig::AffixVenomousSplashPctHP, 0.0f, 25.0f, "Venomous.SplashPctHP");
-        else if (key == "venomdot")          ok = sFloat(ObjConfig::AffixVenomousPoisonPctPerStack, 0.0f, 15.0f, "Venomous.PoisonPctPerStack");
-        else if (key == "venomstacks")       ok = sUInt(ObjConfig::AffixVenomousMaxStacks, 0u, 15u, "Venomous.MaxStacks");
-        else if (key == "venomdur")          ok = sUInt(ObjConfig::AffixVenomousPoisonDurationMs, 0u, 60000u, "Venomous.PoisonDurationMs");
-        else if (key == "venomarmor")        ok = sUInt(ObjConfig::AffixVenomousArmorRedPct, 0u, 80u, "Venomous.ArmorRedPct");
-        else if (key == "venomarmordur")     ok = sUInt(ObjConfig::AffixVenomousArmorRedDurationMs, 0u, 60000u, "Venomous.ArmorRedDurationMs");
-        else if (key == "flamenova")         ok = sFloat(ObjConfig::AffixFlameboundNovaPctHP, 0.0f, 30.0f, "Flamebound.NovaPctHP");
-        else if (key == "flameburn")         ok = sFloat(ObjConfig::AffixFlameboundBurnPctPerTick, 0.0f, 20.0f, "Flamebound.BurnPctPerTick");
-        else if (key == "flameburndur")      ok = sUInt(ObjConfig::AffixFlameboundBurnDurationMs, 0u, 30000u, "Flamebound.BurnDurationMs");
-        else if (key == "arcanedmg")         ok = sFloat(ObjConfig::AffixArcaneboundExplosionPctHP, 0.0f, 30.0f, "Arcanebound.ExplosionPctHP");
-        else if (key == "arcanerad")         ok = sFloat(ObjConfig::AffixArcaneboundExplosionRadius, 5.0f, 50.0f, "Arcanebound.ExplosionRadius");
-        else if (key == "arcanemana")        ok = sUInt(ObjConfig::AffixArcaneboundManaCostPct, 0u, 500u, "Arcanebound.ManaCostPct");
-        else if (key == "arcanemanadur")     ok = sUInt(ObjConfig::AffixArcaneboundManaCostDurationMs, 0u, 30000u, "Arcanebound.ManaCostDurationMs");
-        else if (key == "tidecd")            ok = sUInt(ObjConfig::AffixTidecallerTotemCooldownMs, 5000u, 120000u, "Tidecaller.TotemCooldownMs");
-        else if (key == "tidedur")           ok = sUInt(ObjConfig::AffixTidecallerTotemDurationMs, 3000u, 60000u, "Tidecaller.TotemDurationMs");
-        else if (key == "tidehp")            ok = sUInt(ObjConfig::AffixTidecallerTotemHpPct, 1u, 100u, "Tidecaller.TotemHpPct");
-        else if (key == "tidepulse")         ok = sUInt(ObjConfig::AffixTidecallerPulseIntervalMs, 1000u, 15000u, "Tidecaller.PulseIntervalMs");
-        else if (key == "tideheal")          ok = sFloat(ObjConfig::AffixTidecallerHealPct, 0.1f, 25.0f, "Tidecaller.HealPct");
-        else if (key == "tiderad")           ok = sFloat(ObjConfig::AffixTidecallerHealRadius, 10.0f, 100.0f, "Tidecaller.HealRadius");
-        else if (key == "autospawnsec")      ok = sUInt(ObjConfig::BountyAutoSpawnIntervalSec, 0u, 86400u, "Bounty.AutoSpawn.IntervalSec");
-        else if (key == "autospawnchance")   ok = sUInt(ObjConfig::BountyAutoSpawnChancePct, 1u, 100u, "Bounty.AutoSpawn.ChancePct");
-        else if (key == "t1weight")          ok = sUInt(ObjConfig::TierWeight[1], 0u, 1000u, "Tier1.Weight");
-        else if (key == "t2weight")          ok = sUInt(ObjConfig::TierWeight[2], 0u, 1000u, "Tier2.Weight");
-        else if (key == "t3weight")          ok = sUInt(ObjConfig::TierWeight[3], 0u, 1000u, "Tier3.Weight");
-        else if (key == "t1dur")             ok = sUInt(ObjConfig::TierDurationSec[1], 0u, 7200u, "Tier1.DurationSec");
-        else if (key == "t2dur")             ok = sUInt(ObjConfig::TierDurationSec[2], 0u, 7200u, "Tier2.DurationSec");
-        else if (key == "t3dur")             ok = sUInt(ObjConfig::TierDurationSec[3], 0u, 7200u, "Tier3.DurationSec");
-        else if (key == "t1rank")            ok = sUInt(ObjConfig::TierRank[1], 0u, 4u, "Tier1.Rank");
-        else if (key == "t2rank")            ok = sUInt(ObjConfig::TierRank[2], 0u, 4u, "Tier2.Rank");
-        else if (key == "t3rank")            ok = sUInt(ObjConfig::TierRank[3], 0u, 4u, "Tier3.Rank");
-        else if (key == "t1escrank")         ok = sUInt(ObjConfig::TierEscortRank[1], 0u, 4u, "Tier1.EscortRank");
-        else if (key == "t2escrank")         ok = sUInt(ObjConfig::TierEscortRank[2], 0u, 4u, "Tier2.EscortRank");
-        else if (key == "t3escrank")         ok = sUInt(ObjConfig::TierEscortRank[3], 0u, 4u, "Tier3.EscortRank");
-        else if (key == "duntrash")          ok = sUInt(ObjConfig::DungeonTrashCount, 0u, 150u, "Dungeon.TrashCount");
-        else if (key == "dunboss")           ok = sUInt(ObjConfig::DungeonBossCount, 1u, 20u, "Dungeon.BossCount");
-        else if (key == "raidboss")          ok = sUInt(ObjConfig::RaidBossCount, 1u, 20u, "Raid.BossCount");
-        else if (key == "dailycount")        ok = sUInt(ObjConfig::DailyCount, 1u, 3u, "Daily.Count");
-        else if (key == "emblemid")          ok = sUInt(ObjConfig::EmblemItemId, 0u, 999999u, "Rewards.EmblemItemId");
-        else if (key == "itemid")            ok = sUInt(ObjConfig::CustomRewardItemId, 0u, 999999u, "Rewards.CustomItem.Id");
-        else if (key == "itemcount")         ok = sUInt(ObjConfig::CustomRewardItemCount, 0u, 100u, "Rewards.CustomItem.Count");
-        else if (key == "itemchance")        ok = sUInt(ObjConfig::CustomRewardItemChancePct, 1u, 100u, "Rewards.CustomItem.ChancePct");
-        else if (key == "itemmode")
+        if (!handled && key == "itemmode")
         {
             if (valLow.empty() || valLow == "toggle")
                 ObjConfig::CustomRewardItemMode = (ObjConfig::CustomRewardItemMode == 0u) ? 1u : 0u;
@@ -7536,9 +8210,9 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
                 return false;
             }
             msg = std::string("Rewards.CustomItem.Mode set to ") + (ObjConfig::CustomRewardItemMode == 0u ? "Add alongside Emblem/Badge" : "Replace Emblem/Badge");
-            ok = true;
+            ok = true; handled = true;
         }
-        else if (key == "itemscope")
+        if (!handled && key == "itemscope")
         {
             if (valLow.empty() || valLow == "cycle")
                 ObjConfig::CustomRewardItemScope = (ObjConfig::CustomRewardItemScope + 1u) % 4u;
@@ -7557,27 +8231,9 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
             }
             static char const* scopeLabels[4] = { "All Objectives", "Bounties Only", "Dungeons / Raids / T3 Only", "Non-Bounty Only (Zone/Dun/Raid/Daily)" };
             msg = std::string("Rewards.CustomItem.Scope set to ") + scopeLabels[ObjConfig::CustomRewardItemScope];
-            ok = true;
+            ok = true; handled = true;
         }
-        else if (key == "zonegold")          ok = sUInt(ObjConfig::ZoneGold, 0u, 10000u, "Zone.Gold");
-        else if (key == "zoneemb")           ok = sUInt(ObjConfig::ZoneEmblems, 0u, 100u, "Zone.Emblems");
-        else if (key == "t1gold")            ok = sUInt(ObjConfig::TierGold[1], 0u, 10000u, "Bounty.Tier1.Gold");
-        else if (key == "t1emb")             ok = sUInt(ObjConfig::TierEmblems[1], 0u, 100u, "Bounty.Tier1.Emblems");
-        else if (key == "t2gold")            ok = sUInt(ObjConfig::TierGold[2], 0u, 10000u, "Bounty.Tier2.Gold");
-        else if (key == "t2emb")             ok = sUInt(ObjConfig::TierEmblems[2], 0u, 100u, "Bounty.Tier2.Emblems");
-        else if (key == "t3gold")            ok = sUInt(ObjConfig::TierGold[3], 0u, 10000u, "Bounty.Tier3.Gold");
-        else if (key == "t3emb")             ok = sUInt(ObjConfig::TierEmblems[3], 0u, 100u, "Bounty.Tier3.Emblems");
-        else if (key == "dungold")           ok = sUInt(ObjConfig::DungeonGold, 0u, 10000u, "Dungeon.Gold");
-        else if (key == "dunemb")            ok = sUInt(ObjConfig::DungeonEmblems, 0u, 100u, "Dungeon.Emblems");
-        else if (key == "raidgold")          ok = sUInt(ObjConfig::RaidGold, 0u, 10000u, "Raid.Gold");
-        else if (key == "raidemb")           ok = sUInt(ObjConfig::RaidEmblems, 0u, 100u, "Raid.Emblems");
-        else if (key == "dailygold")         ok = sUInt(ObjConfig::DailyGold, 0u, 10000u, "Daily.Gold");
-        else if (key == "dailyemb")          ok = sUInt(ObjConfig::DailyEmblems, 0u, 100u, "Daily.Emblems");
-        else if (key == "bountyaffixpct")    ok = sUInt(ObjConfig::BountyAffixRewardBonusPct, 0u, 200u, "Bounty.Affixes.RewardBonusPct");
-        else if (key == "bountyaffixemb")    ok = sUInt(ObjConfig::BountyAffixBonusEmblems, 0u, 20u, "Bounty.Affixes.BonusEmblems");
-        else if (key == "streakpct")         ok = sUInt(ObjConfig::StreakBonusPct, 0u, 100u, "Streak.BonusPct");
-        else if (key == "streakmax")         ok = sUInt(ObjConfig::StreakMax, 1u, 20u, "Streak.Max");
-        else
+        if (!handled)
         {
             handler->PSendSysMessage("Unknown setting '{}'. Run '.gsobj set' to list all keys.", key);
             return false;

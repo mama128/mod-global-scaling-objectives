@@ -4,7 +4,7 @@
 
 **Standalone dynamic objectives companion module for [`mod-global-scaling`](https://github.com/mama128/mod-global-scaling) (AzerothCore 3.3.5a).**
 
-`mod-global-scaling-objectives` brings a dynamic, World-Quest-inspired progression loop to Azeroth, Outland, Northrend, Dungeons, and Raids. It automatically generates **Overworld Zone Objectives** (Skirmishes & Elite Purges), **3-Tier Wanted Bounty Hunts** (TempSummon Nemesis carriers with `BountyBlankAI`, **2–10 Boss Grand Councils** with optional `SharedHealth`, **Boss CC Immunity (`Rank >= 3`)**, **Council Spell Pacing**, **Massive Army Battles** with concentric infantry rings, countdown timers with in-combat grace, **8 live-tunable champion affixes**, **VMAP anti-clipping & city/sanctuary-protected spawning**, and **640+ hot-reloadable `.ini` presets**), **Dungeon & Raid Instance Objectives**, **Daily Contracts**, and **Level-Aware Session Streak Rewards** (level-scaled Gold, `QuestXP.dbc` leveling XP, and level-gated Emblems/Tokens) — **100% in server RAM, with zero SQL modifications and zero client MPQ patches**.
+`mod-global-scaling-objectives` brings a dynamic, World-Quest-inspired progression loop to Azeroth, Outland, Northrend, Dungeons, and Raids. It automatically generates **Overworld Zone Objectives** (Skirmishes & Elite Purges), **3-Tier Wanted Bounty Hunts** (TempSummon Nemesis carriers with `BountyBlankAI`, **2–10 Boss Grand Councils** with optional `SharedHealth`, **Boss CC Immunity (`Rank >= 3`)**, **Council Spell Pacing**, **Massive Army Battles** with concentric infantry rings, countdown timers with in-combat grace, **8 live-tunable champion affixes**, **VMAP anti-clipping & city/sanctuary-protected spawning**, and **640+ hot-reloadable `.ini` presets**), **Dungeon & Raid Instance Objectives**, **Daily Contracts**, and **Level-Aware Session Streak & XP Bonus Rewards** (level-scaled Gold, per-objective `QuestXP.dbc` multipliers + passive `OnPlayerGiveXP` kill/bounty/buff XP bonuses, level-gated Emblems/Tokens, and optional Custom Item Rewards), plus **Smooth Stepped Weather & Dual-Layer Camera Shake Atmosphere FX** — **100% in server RAM, with zero SQL modifications and zero client MPQ patches**.
 
 It also ships with an **optional (but strongly recommended) lightweight Lua client addon (`addons/GlobalScalingObjectivesUI/`)** that syncs in real time via `CHAT_MSG_ADDON` (prefix `GSO`, **zero packets sent to Playerbots**) to provide a movable **Floating Objectives Tracker HUD** with live Bounty compass radar and 1-click `Target` / `Arrow` buttons, a **Smart Cold-to-Hot Bounty Direction Arrow** (tracks closest Council boss + nearby free world bounties, auto-hides in combat), a **7-tab Control Panel (`/gsobj`)** featuring an interactive **Preset Browser & Bestiary** tab, an **Affixes Quick Pool & Live Tester** tab, **live RAM-only Config & Rewards tuning** (no `.conf` editing required), `.ini` pack export/reload actions, completion celebration toasts, multi-GUID Wanted Bounty & Council creature tooltip highlights, session statistics, and a native **Interface → AddOns** options panel.
 
@@ -53,7 +53,7 @@ Automatically generates a local combat objective whenever you enter (or score a 
 Track down or summon **3-Tier Wanted Bounties** (**T1 Lieutenant**, **T2 Champion**, **T3 Nemesis**) with live compass tracking and hot-reloadable `.ini` presets:
 - **TempSummon Nemesis Carriers (`SpawnMode = 1`, Default):** Leases clean unused `rank = 0` `CreatureTemplate` shells at startup (pool of 200 shells), applies RAM-only name/title/type/rank/stats/model/weapon overrides with `BountyBlankAI`, and restores native templates cleanly on despawn, logout, or grid unload (no silent fallback to `Mode 0`; optional pool exhaustion debug logging via `Bounty.LogPoolExhausted`).
 - **Boss CC Immunity (`Rank >= 3`) & Tactical Targets:** Skull Bosses (`Rank = 3`) are automatically immune to all crowd-control mechanics and knockbacks on their spawned instance, while Escorts (`Rank 0–1`) and Champion/Lieutenant partners (`Rank 1–2`) remain CC- and interrupt-eligible for tactical control.
-- **Neutral-Until-Attacked & Full Squad Rally:** Spawns start neutral (`NeutralUntilAttacked = 1`, forced neutral inside instances) so leveling players are safe until engaging. Pulling any boss, lieutenant, or escort rallies the entire force alongside optional weather, camera shakes, aggro sounds, and 50% HP morphs.
+- **Neutral-Until-Attacked, Full Squad Rally & Atmosphere FX (`Bounty.Weather.*` & `Bounty.CameraShake.*`):** Spawns start neutral (`NeutralUntilAttacked = 1`, forced neutral inside instances) so leveling players are safe until engaging. Pulling any boss, lieutenant, or escort rallies the entire force alongside aggro sounds, 50% HP morphs, **WeatherVibe-inspired smooth stepped Weather** (ramps IN across Light → Medium → Heavy on aggro and fades OUT cleanly on death/evade/despawn — works seamlessly even with `ActivateWeather = 1` in `worldserver.conf`), and **Dual-Layer Camera Shake** (native `SMSG_CAMERA_SHAKE` pulses + smooth inward-clamped `WorldFrame` shake in `GlobalScalingObjectivesUI` across Spawn / Aggro / 50% HP / Death events).
 - **Multi-Boss Grand Councils, Shared Health & Spell Pacing (2–10 Bosses):** Link twin bosses, trios, or full **10-boss Grand Councils** (surpassing ToC 25 Faction Champions) in `.ini` packs using `Partner` and `SharedHealth = 1` (synchronized HP% pool + simultaneous death) or `SharedHealth = 0` (auto-softened independent HP/damage with live radar handoff). `Bounty.CouncilSpellPacingMs` (default `2800` ms) staggers initial casts and paces offensive AoEs across council members so hard-hitting spells stay lethal without stacking 3+ instant-wipe AoEs in the same millisecond.
 - **Massive Army Battles & Concentric Formations:** Deploy up to **25 infantry per escort pack** in clean **concentric battalion rings** (`6 -> 12 -> 18 -> 24...`) around a General and Lieutenants, with per-preset `EscortRank`, `EscortHealthMult`, and `EscortDamageMult` so 30–40+ cannon-fodder soldiers fall cleanly to AoE.
 - **VMAP Anti-Clipping Spawning, City/Sanctuary Protection, Wild-Mob Immunity & Anti-OS Cap:** Evaluates candidate spawn clearings via 360° 8-ray VMAP line-of-sight checks, terrain slope filtering, underwater rejection, **capital/city/town/sanctuary protection (`Bounty.AllowInCities = 0`, toggleable live via `.gsobj set incities` or `/gsobj config`)**, and overhead bridge/archway detection (`HasOverheadObstruction`), and snaps Council partners & Escorts cleanly inward if pillars, walls, or towns block their formation slot. Flying mounts snap spawns cleanly to terrain (`300 yd` downward lookup), Tier 3 Nemesis bosses prioritize same-zone Level 80 camps, wild NPCs ignore spawned bounties/escorts (`UNIT_FLAG_IMMUNE_TO_NPC`), and `Bounty.MaxHitPctHP` (default `35%` MaxHP/hit) prevents scaling spikes from one-shotting players.
@@ -91,7 +91,9 @@ Provides a deterministic daily rotation of **`Daily.Count` (1–3, default `3`)*
 Every completed objective grants customizable rewards tailored to your character's level:
 - **Level-Scaled Gold:** Independently configurable at max level (`Zone = 25g`, `Tier 1 = 35g`, `Tier 2 = 65g`, `Tier 3 = 120g`, `Dungeon = 60g`, `Raid = 120g`, `Daily = 50g`). Characters below max level automatically receive quadratically scaled Gold (`(level / maxLevel)^2`, floor `1g`) to keep the leveling economy balanced.
 - **Level-Gated Emblems / Badges & Optional Custom Item Rewards (`Rewards.EmblemItemId` & `Rewards.CustomItem.*`):** Defaults to **`0` (Disabled — Gold & XP only)** for a clean progression baseline. Enable a currency anytime in `.conf` or via 1-click presets in `/gsobj rewards` for **all 5 WotLK Emblems** (`40752`–`49426`) or **TBC Badge of Justice (`29434`)**, and optionally configure a **Custom Item Reward** granted *in addition to* or *replacing* Emblems (with configurable `Count`, `ChancePct`, and objective `Scope`), plus optional per-GUID `DonorLoot` and `BonusItems` from `.ini` presets (currency entries in `.ini` `BonusItems` automatically follow your active `EmblemItemId` and are skipped when set to `0`). **WotLK Emblems** (`40752`, `40753`, `45624`, `47241`, `49426`) automatically require **Level 80+** and **TBC Badge of Justice** (`29434`) requires **Level 70+**.
-- **Leveling XP (`Rewards.XP.Enable = 1`):** Characters below max level receive scaled `QuestXP.dbc` experience multiplied by the server's `Rate.XP.Quest`.
+- **Configurable XP Bonus System (`Rewards.XP.Enable = 1`, Anti-Double-Dipping Guarded):** Characters below max level benefit from:
+  - **Per-Objective Completion XP % (`Rewards.*.XPPct`, `0–1000%` on `QuestXP.dbc`):** Independent multipliers for **Zone (`100%`)**, **Bounty T1 (`100%`) / T2 (`150%`) / T3 (`225%`)**, **Dungeon (`150%`)**, **Raid (`250%`)**, and **Daily (`125%`)**, stacked with `Rate.XP.Quest`, Streak, and Affix multipliers.
+  - **Passive Kill & Bounty XP (`OnPlayerGiveXP`):** **`XP.KillStreakPct = 5`** (`+5%` creature kill XP per active Streak stack), **`XP.BountyKillPct = 50`** (direct kill XP bonus on Bounties & Escorts: Escort `0.5x`, T1 `1x`, T2 `1.5x`, T3 `2x`), and **`XP.BuffPct = 15` / `BuffDurSec = 600`** (RAM-only temporary `+15%` XP buff for `10 min` granted/refreshed on completing any objective, shown as `[XP+15%]` in the HUD).
 - **Session Streak Bonus (`Streak.Enable = 1`):** Chaining completed objectives builds a session streak (`+10%` Gold & XP per stack, up to `5` stacks = **`+50%`**, all configurable live in RAM). Resets on logout or manually via `.gsobj resetstreak`.
 
 </details>
@@ -137,9 +139,9 @@ While `mod-global-scaling-objectives` is **100% plug-and-play server-side** and 
   - **Presets (`/gsobj presets` / `/gsobj bestiary` — Tab 2):** Interactive on-demand `.ini` Preset Browser & persistent **Bestiary** (`SavedVariables`, zero SQL) with real-time search, **Tier** (`All`/`T1`/`T2`/`T3`), **Type** (`Solo`/`Council`/`Army`), and **Bestiary** (`Unkilled`/`Defeated`) filters, mouse-wheel scrolling, 1-click **`Spawn`**, **`Rnd Match`**, and detailed hover tooltips showing kill counts.
   - **Config (`/gsobj config` — Tab 3, Admin Live RAM Tuning):** Clean 3×5 grid of 1-click toggles for systems, safety, and Nemesis flags (`Zone Obj`, `Bounties`, `B.Affixes`, `NemesisSpn`, `Neutral`, `Escorts`, `In Cities`, `In Dun/Rd`, `Dun Obj`, `Raid Obj`, `Dailies`, `QuestXP`, `Streak`, `AutoGen`, `Chat Msg`) plus live numeric editors for tier weights, timers, auto-spawn, affix count, and goals — with **Restore `.conf`**.
   - **Affixes (`/gsobj affixes` — Tab 4, Quick Pool Selector & Live Tester):** Live pool status banner, `All (8)` / `None` / `Count: 0-2` / `Clear Boss` controls, full `Spawn T1 / T2 / T3 / Rnd` test bar, 8 trait Toggle + `Solo` force-test buttons with mechanic hover tooltips, archetype pool presets (`Anti-Melee`, `Anti-Caster`, `Elements`, `New 4 Only`), and 8 live RAM tuning fields (`Thorn Refl%`, `Shadow Refl%`, `Storm KB yd`, `Frost Slow%`, `Arcane Mana%`, `Tide Heal%`, `Dispel Re(ms)`, `Storm Re(ms)`).
-  - **Rewards (`/gsobj rewards` — Tab 5, Admin Live RAM Tuning):** 1-click presets for **all 5 WotLK Emblems** (*Heroism*, *Valor*, *Conquest*, *Triumph*, *Frost*), **TBC Badge of Justice (`29434`)**, and **None (`0`)**; a dedicated **Custom Item Reward** panel (`Item ID` with live preview, `Qty` where `0` matches token count, `Chance %`, `+ Add to Emblem` vs `Replace Emblem`, and `All` / `Bounties` / `Dun/Raid/T3` / `Non-Bounty` scope); a full-name 3-column Gold & Token table (zero contractions); and Affix / Streak multiplier editors.
+  - **Rewards (`/gsobj rewards` — Tab 5, Admin Live RAM Tuning):** 1-click presets for **all 5 WotLK Emblems** (*Heroism*, *Valor*, *Conquest*, *Triumph*, *Frost*), **TBC Badge of Justice (`29434`)**, and **None (`0`)**; a dedicated **Custom Item Reward** panel (`Item ID` with live preview, `Qty` where `0` matches token count, `Chance %`, `+ Add to Emblem` vs `Replace Emblem`, and `All` / `Bounties` / `Dun/Raid/T3` / `Non-Bounty` scope); a clean **4-column table** (`Objective Type | Gold (Lv80) | Tokens | XP % (0-1000)`); and live multipliers for **Affix Bonus**, **Streak Bonus**, **Kill Streak XP%**, **Bounty Kill XP%**, **Obj XP Buff (%)**, and **XP Buff Dur (s)**.
   - **Stats (`/gsobj stats` — Tab 6):** Session summary tracking active streak, total objectives completed, Gold/Emblems earned, loaded `.ini` preset counts (`T1 / T2 / T3`), **Bestiary Collection** progress (`X/Y %`), and 1-click **Reload .ini Packs** / **Export Default .ini Packs** / **Open Preset Browser** / **Reset Bestiary**.
-  - **Options (Tab 7):** Independently toggle the Floating Tracker HUD, HUD lock, Bounty Direction Arrow, auto-hide arrow in combat, nearby free world bounty tracking, arrow lock, per-GUID Wanted Bounty & Council tooltip highlight, celebration toasts, sounds, Minimap button, window position reset, and `/gsobj demo` preview mode.
+  - **Options & Atmosphere FX (`/gsobj fx` — Tab 7):** Independently toggle the Floating Tracker HUD, HUD lock, Bounty Direction Arrow, auto-hide arrow in combat, nearby free world bounty tracking, arrow lock, per-GUID Wanted Bounty & Council tooltip highlight, celebration toasts, sounds, client Camera Shake toggle & strength `%`, Minimap button, full server RAM **Smooth Weather & Camera Shake** tuning (`In(s)`, `Out(s)`, `Steps`, `W%`, `Shk%`, `Dur(ms)`, `Pulses`, `All T3 Shk`, `Spawn / Aggro / 50% HP / Death` triggers), 1-click **`Test Shake`** & cycling **`Test Weather`** buttons, window position reset, and `/gsobj demo` preview mode.
 - **Draggable Minimap Button (`135°` default), Right-Click Quick Menu, Celebration Toasts & Blizzard `Interface → AddOns` Panel:** Sits cleanly on the minimap arc alongside `GlobalScalingLootUI`, `GlobalScalingUI`, and `EpicBossesUI`, supports right-click T1/T2/T3/reload shortcuts, pops a clickable toast upon completing any objective, and integrates natively under **Interface → AddOns → Global Scaling Objectives**.
 
 ---
@@ -162,7 +164,7 @@ While `mod-global-scaling-objectives` is **100% plug-and-play server-side** and 
 | `.gsobj toggle` | Administrator | Toggles `mod-global-scaling-objectives` ON or OFF live in RAM. |
 | `.gsobj reload` | Administrator | Reloads all `.ini` bounty presets recursively from `BountiesDir` and syncs connected addons. |
 | `.gsobj export [force]` | Administrator | Exports default `.ini` starter packs and `README_CUSTOM_BOUNTIES.ini` (`force` overwrites existing files). |
-| `.gsobj set <key> [value]` | Administrator | Live RAM-only tuning of configuration keys (never writes to `.conf`). Run `.gsobj set` with no arguments to list all valid keys (including `incities`, `ininstances`, `affixpool`, `bossdispelimmune`, `dispelreapply`, all 37 affix tuning keys, `itemid`, `itemcount`, `itemchance`, `itemmode`, `itemscope`, `maxhitpct`, `councilpacing`, `t1rank..t3rank`, `t1escrank..t3escrank`). |
+| `.gsobj set <key> [value]` | Administrator | Live RAM-only tuning of all 125 configuration keys (never writes to `.conf`). Run `.gsobj set` with no arguments to list all keys (including `incities`, `ininstances`, `weather*`, `shake*`, `testweather`, `testshake`, `affixpool`, `bossdispelimmune`, `dispelreapply`, all 37 affix keys, `itemid/itemcount/itemchance/itemmode/itemscope`, `zonexp/t1xp..t3xp/dunxp/raidxp/dailyxp/killstreakxp/bountykillxp/xpbuffpct/xpbuffdur`, `maxhitpct`, `councilpacing`). |
 
 ### Client Addon Commands (`/gsobj` or `/gso`)
 
@@ -175,6 +177,9 @@ While `mod-global-scaling-objectives` is **100% plug-and-play server-side** and 
 | `/gsobj arrow` | Toggles the movable **Cold-to-Hot Bounty Direction Arrow** ON or OFF. |
 | `/gsobj rewards` | Opens the **Rewards & Streak** tuning tab directly. |
 | `/gsobj stats` | Opens the **Session Stats & Packs** tab directly. |
+| `/gsobj fx` *(or `options`)* | Opens the **Options & Atmosphere FX** tab directly. |
+| `/gsobj testshake [pct]` | Triggers an immediate Dual-Layer Camera Shake test. |
+| `/gsobj testweather [1\|2\|3\|86\|0]` | Smoothly fades in Rain (`1`), Snow (`2`), Sandstorm (`3`), Thunders (`86`), or fades out to clear sky (`0`). |
 | `/gsobj hud` | Toggles the movable **Floating Objectives Tracker HUD** ON or OFF. |
 | `/gsobj bounty [1\|2\|3\|name]` | Shortcut for `.gsobj bounty`. |
 | `/gsobj reroll` | Shortcut for `.gsobj reroll zone`. |
@@ -243,6 +248,20 @@ GlobalScalingObjectives.Bounty.MaxHitPctHP          = 35
 GlobalScalingObjectives.Bounty.LogPoolExhausted     = 1
 GlobalScalingObjectives.Bounty.CouncilSpellPacingMs = 2800
 GlobalScalingObjectives.Bounty.BossDispelImmune     = 0
+
+# Smooth Weather & Dual-Layer Camera Shake Atmosphere FX
+GlobalScalingObjectives.Bounty.Weather.Enable       = 1
+GlobalScalingObjectives.Bounty.Weather.FadeInSec    = 6
+GlobalScalingObjectives.Bounty.Weather.FadeOutSec   = 8
+GlobalScalingObjectives.Bounty.Weather.Steps        = 5
+GlobalScalingObjectives.Bounty.Weather.IntensityPct = 100
+GlobalScalingObjectives.Bounty.Weather.Radius       = 120
+GlobalScalingObjectives.Bounty.CameraShake.Enable       = 1
+GlobalScalingObjectives.Bounty.CameraShake.IntensityPct = 100
+GlobalScalingObjectives.Bounty.CameraShake.DurationMs   = 1200
+GlobalScalingObjectives.Bounty.CameraShake.Pulses       = 2
+GlobalScalingObjectives.Bounty.CameraShake.Events       = 7
+GlobalScalingObjectives.Bounty.CameraShake.AllT3        = 1
 GlobalScalingObjectives.Bounty.Affixes.Enable       = 1
 GlobalScalingObjectives.Bounty.Affixes.Count        = 1
 GlobalScalingObjectives.Bounty.Affixes.Pool         = "all"
@@ -273,7 +292,18 @@ GlobalScalingObjectives.Rewards.CustomItem.Count      = 1
 GlobalScalingObjectives.Rewards.CustomItem.ChancePct  = 100
 GlobalScalingObjectives.Rewards.CustomItem.Mode       = 0
 GlobalScalingObjectives.Rewards.CustomItem.Scope      = 0
-GlobalScalingObjectives.Rewards.XP.Enable    = 1
+GlobalScalingObjectives.Rewards.XP.Enable        = 1
+GlobalScalingObjectives.Rewards.XP.KillStreakPct = 5
+GlobalScalingObjectives.Rewards.XP.BountyKillPct = 50
+GlobalScalingObjectives.Rewards.XP.BuffPct       = 15
+GlobalScalingObjectives.Rewards.XP.BuffDurSec    = 600
+GlobalScalingObjectives.Rewards.Zone.XPPct       = 100
+GlobalScalingObjectives.Rewards.Bounty.Tier1.XPPct = 100
+GlobalScalingObjectives.Rewards.Bounty.Tier2.XPPct = 150
+GlobalScalingObjectives.Rewards.Bounty.Tier3.XPPct = 225
+GlobalScalingObjectives.Rewards.Dungeon.XPPct    = 150
+GlobalScalingObjectives.Rewards.Raid.XPPct       = 250
+GlobalScalingObjectives.Rewards.Daily.XPPct      = 125
 GlobalScalingObjectives.Streak.Enable        = 1
 GlobalScalingObjectives.Streak.BonusPct      = 10
 GlobalScalingObjectives.Streak.Max           = 5
@@ -306,9 +336,9 @@ GlobalScalingObjectives.Streak.Max           = 5
 3. Log in, click the Minimap note button (or type `/gsobj` / open **Interface → AddOns → Global Scaling Objectives**), and verify the status reads **Synced**.
 
 ### Upgrading to v2.3.0
-- Pull the latest C++ source (`src/GlobalScalingObjectives.cpp`), rebuild the **`modules`** target in Visual Studio (`RelWithDebInfo`), then build **`worldserver`** (no `.hpp` changes required).
-- Merge `conf/mod_global_scaling_objectives.conf.dist` into your active `configs/modules/mod_global_scaling_objectives.conf` to add `Bounty.AllowInCities`, `Bounty.Affixes.DispelReapplyDelayMs`, `Rewards.CustomItem.*`, and updated `ExcludedZones` (`3487,3557`).
-- Update `addons/GlobalScalingObjectivesUI/` in your WoW 3.3.5a client (`Interface/AddOns/GlobalScalingObjectivesUI/`) and run `/reload` to enable the **Presets & Bestiary** tab, **`In Cities` / `AutoGen` / `Chat Msg`** Config toggles, revamped **Rewards** tab (Currency Presets + Custom Item Reward), Smart Direction Arrow, and live `Dispel Re(ms)` / `Storm Re(ms)` inputs.
+- Pull **both** `src/GlobalScalingObjectives.hpp` (declares `OnPlayerGiveXP`) and `src/GlobalScalingObjectives.cpp`, rebuild the **`modules`** target in Visual Studio (`RelWithDebInfo`), then build **`worldserver`**.
+- Merge `conf/mod_global_scaling_objectives.conf.dist` into your active `configs/modules/mod_global_scaling_objectives.conf` (adds `Bounty.AllowInCities`, `Bounty.Weather.*`, `Bounty.CameraShake.*`, `Bounty.Affixes.DispelReapplyDelayMs`, `Rewards.CustomItem.*`, `Rewards.*.XPPct`, `Rewards.XP.*`, and Silvermoon/Exodar in `ExcludedZones` — zero inline `#` comments).
+- Update `addons/GlobalScalingObjectivesUI/` in your WoW 3.3.5a client (`Interface/AddOns/GlobalScalingObjectivesUI/`) and run `/reload` to enable the **Presets & Bestiary** tab, **Smooth Weather & Camera Shake** controls (`/gsobj fx`), 4-column **Rewards & XP Bonus** tab (`/gsobj rewards`), HUD `[XP+15%]` badge, **`In Cities` / `AutoGen` / `Chat Msg`** Config toggles, Smart Direction Arrow, and live `Dispel Re(ms)` / `Storm Re(ms)` inputs.
 - **Merge** the 55 new `.ini` files from `objectives/bounties/community/` into your server's `configs/modules/objectives/bounties/community/` directory and run `.gsobj reload` in-game (then click **Sync List** in `/gsobj presets`).
 
 ---

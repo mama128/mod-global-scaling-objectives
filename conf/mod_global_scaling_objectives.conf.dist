@@ -87,6 +87,30 @@ GlobalScalingObjectives.Bounty.CouncilSpellPacingMs = 2800
 # 0 = dispellable (default, recommended), 1 = immune. Mage Spellsteal is always blocked on Rank >= 3 bosses.
 GlobalScalingObjectives.Bounty.BossDispelImmune = 0
 
+# --- Atmosphere FX: Smooth Weather (WeatherVibe-inspired) & Dual-Layer Camera Shake ---
+# Smoothly fades boss weather IN across stepped Light -> Medium -> Heavy tiers on aggro
+# and smoothly fades OUT to clear sky on boss death, evade, timeout, or despawn.
+# Non-fine grades are clamped to [0.0001, 0.9999] with smooth client interpolation.
+# FadeInSec / FadeOutSec: 0..30s (0 = instant) | Steps: 1..12 | IntensityPct: 20..150 | Radius: 40..250 yd
+GlobalScalingObjectives.Bounty.Weather.Enable       = 1
+GlobalScalingObjectives.Bounty.Weather.FadeInSec    = 6
+GlobalScalingObjectives.Bounty.Weather.FadeOutSec   = 8
+GlobalScalingObjectives.Bounty.Weather.Steps        = 5
+GlobalScalingObjectives.Bounty.Weather.IntensityPct = 100
+GlobalScalingObjectives.Bounty.Weather.Radius       = 120
+
+# Dual-Layer Camera Shake: sends repeated native SMSG_CAMERA_SHAKE pulses AND a smooth
+# damped WorldFrame camera shake packet to GlobalScalingObjectivesUI clients.
+# IntensityPct: 10..300% | DurationMs: 300..5000 ms | Pulses: 1..5 (350ms apart)
+# Events bitmask: 1=Spawn, 2=Aggro, 4=Phase50%, 8=Death (default 7 = Spawn+Aggro+Phase50%)
+# AllT3: 1 = auto-apply epic shake on all Tier 3 Nemesis bosses
+GlobalScalingObjectives.Bounty.CameraShake.Enable       = 1
+GlobalScalingObjectives.Bounty.CameraShake.IntensityPct = 100
+GlobalScalingObjectives.Bounty.CameraShake.DurationMs   = 1200
+GlobalScalingObjectives.Bounty.CameraShake.Pulses       = 2
+GlobalScalingObjectives.Bounty.CameraShake.Events       = 7
+GlobalScalingObjectives.Bounty.CameraShake.AllT3        = 1
+
 # Optional automatic World Event spawning in hostile zones (0 = manual / on-demand only)
 GlobalScalingObjectives.Bounty.AutoSpawn.IntervalSec = 300
 GlobalScalingObjectives.Bounty.AutoSpawn.ChancePct = 35
@@ -237,26 +261,44 @@ GlobalScalingObjectives.Rewards.CustomItem.Count     = 1
 GlobalScalingObjectives.Rewards.CustomItem.ChancePct = 100
 GlobalScalingObjectives.Rewards.CustomItem.Mode      = 0
 GlobalScalingObjectives.Rewards.CustomItem.Scope     = 0
-GlobalScalingObjectives.Rewards.XP.Enable = 1
+# XP Bonus System (applies to characters below max level, anti-double-dipping guarded)
+#   XP.Enable         : Master toggle for completion XP + passive kill/buff XP bonuses (1 = ON, 0 = OFF)
+#   *.XPPct           : Per-objective completion XP multiplier % on top of QuestXP.dbc (0..1000, 100 = 1.0x)
+#   XP.KillStreakPct  : Passive bonus XP % on creature kills per active Streak stack (0..100, 0 = OFF)
+#   XP.BountyKillPct  : Bonus kill XP % on Bounties & Escorts (0..500; Escort 0.5x, T1 1x, T2 1.5x, T3 2x)
+#   XP.BuffPct        : Temporary XP buff % granted on completing any Objective (0..200, 0 = OFF)
+#   XP.BuffDurSec     : Temporary XP buff duration in seconds (0..3600, refreshed on each completion)
+GlobalScalingObjectives.Rewards.XP.Enable        = 1
+GlobalScalingObjectives.Rewards.XP.KillStreakPct = 5
+GlobalScalingObjectives.Rewards.XP.BountyKillPct = 50
+GlobalScalingObjectives.Rewards.XP.BuffPct       = 15
+GlobalScalingObjectives.Rewards.XP.BuffDurSec    = 600
 
-GlobalScalingObjectives.Rewards.Zone.Gold = 25
+GlobalScalingObjectives.Rewards.Zone.Gold    = 25
 GlobalScalingObjectives.Rewards.Zone.Emblems = 1
+GlobalScalingObjectives.Rewards.Zone.XPPct   = 100
 
-GlobalScalingObjectives.Rewards.Bounty.Tier1.Gold = 35
+GlobalScalingObjectives.Rewards.Bounty.Tier1.Gold    = 35
 GlobalScalingObjectives.Rewards.Bounty.Tier1.Emblems = 1
-GlobalScalingObjectives.Rewards.Bounty.Tier2.Gold = 65
+GlobalScalingObjectives.Rewards.Bounty.Tier1.XPPct   = 100
+GlobalScalingObjectives.Rewards.Bounty.Tier2.Gold    = 65
 GlobalScalingObjectives.Rewards.Bounty.Tier2.Emblems = 3
-GlobalScalingObjectives.Rewards.Bounty.Tier3.Gold = 120
+GlobalScalingObjectives.Rewards.Bounty.Tier2.XPPct   = 150
+GlobalScalingObjectives.Rewards.Bounty.Tier3.Gold    = 120
 GlobalScalingObjectives.Rewards.Bounty.Tier3.Emblems = 5
+GlobalScalingObjectives.Rewards.Bounty.Tier3.XPPct   = 225
 
-GlobalScalingObjectives.Rewards.Dungeon.Gold = 60
+GlobalScalingObjectives.Rewards.Dungeon.Gold    = 60
 GlobalScalingObjectives.Rewards.Dungeon.Emblems = 3
+GlobalScalingObjectives.Rewards.Dungeon.XPPct   = 150
 
-GlobalScalingObjectives.Rewards.Raid.Gold = 120
+GlobalScalingObjectives.Rewards.Raid.Gold    = 120
 GlobalScalingObjectives.Rewards.Raid.Emblems = 5
+GlobalScalingObjectives.Rewards.Raid.XPPct   = 250
 
-GlobalScalingObjectives.Rewards.Daily.Gold = 50
+GlobalScalingObjectives.Rewards.Daily.Gold    = 50
 GlobalScalingObjectives.Rewards.Daily.Emblems = 2
+GlobalScalingObjectives.Rewards.Daily.XPPct   = 125
 
 # Session streak multiplier applied to Gold & XP (+BonusPct% per stack, up to Streak.Max stacks)
 GlobalScalingObjectives.Streak.Enable = 1

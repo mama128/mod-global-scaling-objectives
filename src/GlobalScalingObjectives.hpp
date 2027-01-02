@@ -54,6 +54,7 @@ public:
     void OnPlayerLogout(Player* player) override;
     void OnPlayerMapChanged(Player* player) override;
     void OnPlayerUpdateZone(Player* player, uint32 newZone, uint32 newArea) override;
+    void OnPlayerGiveXP(Player* player, uint32& amount, Unit* victim, uint8 xpSource) override;
 };
 
 class global_scaling_objectives_commandscript : public CommandScript

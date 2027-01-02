@@ -57,6 +57,8 @@ local DEFAULT_DB = {
     showUnitTooltip   = true,
     showToasts        = true,
     playSounds        = true,
+    enableScreenShake = true,
+    shakeStrengthPct  = 100,
     hudPoint          = { "TOPRIGHT", "UIParent", "TOPRIGHT", -220, -530 },
     arrowPoint        = { "TOP",      "UIParent", "TOP",      0,    -96  },
     panelPoint        = { "CENTER",   "UIParent", "CENTER",   0,    0    },
@@ -87,6 +89,17 @@ local OBJ = {
         escorts         = true,
         inInstances     = false,
         inCities        = false,
+        weatherOn       = true,
+        weatherInSec    = 6,
+        weatherOutSec   = 8,
+        weatherSteps    = 5,
+        weatherPct      = 100,
+        shakeOn         = true,
+        shakePct        = 100,
+        shakeDurMs      = 1200,
+        shakePulses     = 2,
+        shakeEvents     = 7,
+        shakeAllT3      = true,
         autoSpawnSec    = 0,
         autoSpawnChance = 35,
         dungeon         = true,
@@ -101,9 +114,9 @@ local OBJ = {
         bountyRad       = 250,
         t1Weight        = 55, t2Weight = 30, t3Weight = 15,
         t1Dur           = 480, t2Dur   = 600, t3Dur   = 900,
-        t1Gold          = 35, t1Emb    = 1,
-        t2Gold          = 65, t2Emb    = 3,
-        t3Gold          = 120, t3Emb   = 5,
+        t1Gold          = 35, t1Emb    = 1, t1Xp    = 100,
+        t2Gold          = 65, t2Emb    = 3, t2Xp    = 150,
+        t3Gold          = 120, t3Emb   = 5, t3Xp    = 225,
         dunTrash        = 20,
         dunBoss         = 2,
         raidBoss        = 3,
@@ -114,10 +127,12 @@ local OBJ = {
         customItemChance = 100,
         customItemMode   = 0, -- 0=Add alongside Emblem, 1=Replace Emblem
         customItemScope  = 0, -- 0=All Objectives, 1=Bounties Only, 2=Dun/Raid/T3 Only, 3=Non-Bounty Only
-        zoneGold         = 25,  zoneEmb   = 1,
-        dunGold         = 60,  dunEmb    = 3,
-        raidGold        = 120, raidEmb   = 5,
-        dailyGold       = 50,  dailyEmb  = 2,
+        zoneGold        = 25,  zoneEmb   = 1, zoneXp  = 100,
+        dunGold         = 60,  dunEmb    = 3, dunXp   = 150,
+        raidGold        = 120, raidEmb   = 5, raidXp  = 250,
+        dailyGold       = 50,  dailyEmb  = 2, dailyXp = 125,
+        killStreakXp    = 5,   bountyKillXp = 50,
+        xpBuffPct       = 15,  xpBuffDurSec = 600,
         streakPct       = 10,  streakMax = 5,
         pT1Count        = 0,   pT2Count  = 0, pT3Count = 0,
     },
@@ -188,8 +203,10 @@ local OBJ = {
         bounties  = 0,
         instances = 0,
         dailies   = 0,
-        gold      = 0,
-        emblems   = 0,
+        gold        = 0,
+        emblems     = 0,
+        xpBuffPct   = 0,
+        xpBuffEndAt = 0,
     },
     demoMode = false,
 }
@@ -480,6 +497,77 @@ local function SetTextureRotationCCW(tex, theta)
 end
 
 --------------------------------------------------------------------------------
+-- 0. Smooth Damped WorldFrame Camera Shake Engine (pcall-safe, auto-restores)
+--------------------------------------------------------------------------------
+
+local shakeFrame = CreateFrame("Frame", "GSO_CameraShakeDriver", UIParent)
+shakeFrame:Hide()
+local shakeState = { active = false, startAt = 0, duration = 1.2, amp = 10, freq = 28, seed = 0 }
+
+local function ResetWorldFrameShake()
+    shakeState.active = false
+    shakeFrame:Hide()
+    pcall(function()
+        WorldFrame:SetUserPlaced(false)
+        WorldFrame:ClearAllPoints()
+        WorldFrame:SetAllPoints()
+    end)
+end
+
+local function StartClientCameraShake(ampPx, durationMs, freqHz)
+    local db = GlobalScalingObjectivesUIDB
+    if db and db.enableScreenShake == false then
+        return
+    end
+    local mult = ((db and tonumber(db.shakeStrengthPct)) or 100) / 100.0
+    if mult <= 0.05 then return end
+    local effAmp = math.min(40, math.max(2.0, (tonumber(ampPx) or 12) * mult))
+    local effDur = math.min(5.0, math.max(0.25, (tonumber(durationMs) or 1200) / 1000.0))
+    local effFreq = math.min(60, math.max(12, tonumber(freqHz) or 30))
+    shakeState.active   = true
+    shakeState.startAt  = GetTime()
+    shakeState.duration = effDur
+    shakeState.amp      = effAmp
+    shakeState.freq     = effFreq
+    shakeState.seed     = math.random() * 6.28318
+    pcall(function() WorldFrame:SetUserPlaced(false) end)
+    shakeFrame:Show()
+end
+
+shakeFrame:SetScript("OnUpdate", function()
+    if not shakeState.active then
+        ResetWorldFrameShake()
+        return
+    end
+    local elapsed = GetTime() - shakeState.startAt
+    if elapsed >= shakeState.duration then
+        ResetWorldFrameShake()
+        return
+    end
+    local progress = elapsed / shakeState.duration
+    local env = (1.0 - progress) ^ 1.5
+    local a = shakeState.amp * env
+    local w = shakeState.freq
+    local ph = shakeState.seed
+    -- Keep all 4 viewport edges strictly inside [0..W, 0..H] with constant (W-2a) x (H-2a) size!
+    -- DirectX9 in WoW 3.3.5a clamps any negative/out-of-screen WorldFrame edges back to (0,0,W,H).
+    local dx = (math.sin(elapsed * w + ph) * 0.72 + (math.random() * 2 - 1) * 0.28) * a
+    local dy = (math.cos(elapsed * w * 1.31 + ph * 1.7) * 0.72 + (math.random() * 2 - 1) * 0.28) * a
+    local left   = a + dx    -- [0, 2a] >= 0 (inward right)
+    local right  = -a + dx   -- [-2a, 0] <= 0 (inward left)
+    local top    = -a + dy   -- [-2a, 0] <= 0 (inward down)
+    local bottom = a + dy    -- [0, 2a] >= 0 (inward up)
+    local ok = pcall(function()
+        WorldFrame:ClearAllPoints()
+        WorldFrame:SetPoint("TOPLEFT", left, top)
+        WorldFrame:SetPoint("BOTTOMRIGHT", right, bottom)
+    end)
+    if not ok then
+        ResetWorldFrameShake()
+    end
+end)
+
+--------------------------------------------------------------------------------
 -- 1. Movable Compact Floating Objectives Tracker HUD
 --------------------------------------------------------------------------------
 
@@ -604,7 +692,11 @@ RefreshTrackerHUD = function()
     local streakTag = (OBJ.cfg.streak and st.streak > 0)
         and string.format(" |cffffd700[x%d +%d%%]|r", st.streak, st.streak * (OBJ.cfg.streakPct or 10))
         or ""
-    UI.hudHeader:SetText("|cff33ccffObjectives|r" .. streakTag .. (OBJ.demoMode and " |cffffd700(Demo)|r" or ""))
+    local xpRem = math.max(0, math.floor((st.xpBuffEndAt or 0) - GetTime()))
+    local xpTag = (OBJ.cfg.xp and (st.xpBuffPct or 0) > 0 and xpRem > 0)
+        and string.format(" |cffcc88ff[XP+%d%%]|r", st.xpBuffPct)
+        or ""
+    UI.hudHeader:SetText("|cff33ccffObjectives|r" .. streakTag .. xpTag .. (OBJ.demoMode and " |cffffd700(Demo)|r" or ""))
 
     if not OBJ.cfg.enable then
         UI.hudLines[1]:SetText("|cffff5555Module Disabled|r")
@@ -982,7 +1074,7 @@ end
 --------------------------------------------------------------------------------
 
 local panel = CreateFrame("Frame", "GSO_MainPanel", UIParent)
-panel:SetSize(476, 536)
+panel:SetSize(476, 564)
 panel:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
 panel:SetFrameStrata("DIALOG")
 panel:SetClampedToScreen(true)
@@ -2100,36 +2192,40 @@ do
         if RefreshPanelUI then RefreshPanelUI() end
     end)
 
-    -- Clear Full-Name Table: Objective Type | Gold (Lv 80) | Emblems / Badges
+    -- 4-Column Rewards Table: Objective Type | Gold (Lv 80) | Tokens | XP %
     local colObj = tab3:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    colObj:SetPoint("TOPLEFT", 6, -150)
+    colObj:SetPoint("TOPLEFT", 6, -148)
     colObj:SetText("Objective Type")
 
     local colGold = tab3:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    colGold:SetPoint("TOPLEFT", 186, -150)
-    colGold:SetText("Gold (Lv 80)")
+    colGold:SetPoint("TOPLEFT", 164, -148)
+    colGold:SetText("Gold (Lv80)")
 
     local colTok = tab3:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    colTok:SetPoint("TOPLEFT", 316, -150)
-    colTok:SetText("Emblems / Badges")
+    colTok:SetPoint("TOPLEFT", 268, -148)
+    colTok:SetText("Tokens")
+
+    local colXp = tab3:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    colXp:SetPoint("TOPLEFT", 358, -148)
+    colXp:SetText("XP % (0-1000)")
 
     local rewardRows = {
-        { lbl = "|cff66eeffTier 1 Bounty (Lieutenant)|r", gKey = "t1Gold",    gCmd = "t1gold",    eKey = "t1Emb",    eCmd = "t1emb" },
-        { lbl = "|cffffaa33Tier 2 Bounty (Champion)|r",   gKey = "t2Gold",    gCmd = "t2gold",    eKey = "t2Emb",    eCmd = "t2emb" },
-        { lbl = "|cffff5555Tier 3 Bounty (Nemesis)|r",    gKey = "t3Gold",    gCmd = "t3gold",    eKey = "t3Emb",    eCmd = "t3emb" },
-        { lbl = "Zone Objective",                         gKey = "zoneGold",  gCmd = "zonegold",  eKey = "zoneEmb",  eCmd = "zoneemb" },
-        { lbl = "Dungeon Objective",                      gKey = "dunGold",   gCmd = "dungold",   eKey = "dunEmb",   eCmd = "dunemb" },
-        { lbl = "Raid Objective",                         gKey = "raidGold",  gCmd = "raidgold",  eKey = "raidEmb",  eCmd = "raidemb" },
-        { lbl = "Daily Contract",                         gKey = "dailyGold", gCmd = "dailygold", eKey = "dailyEmb", eCmd = "dailyemb" },
+        { lbl = "|cff66eeffTier 1 (Lieutenant)|r", gKey = "t1Gold",    gCmd = "t1gold",    eKey = "t1Emb",    eCmd = "t1emb",    xKey = "t1Xp",    xCmd = "t1xp" },
+        { lbl = "|cffffaa33Tier 2 (Champion)|r",   gKey = "t2Gold",    gCmd = "t2gold",    eKey = "t2Emb",    eCmd = "t2emb",    xKey = "t2Xp",    xCmd = "t2xp" },
+        { lbl = "|cffff5555Tier 3 (Nemesis)|r",    gKey = "t3Gold",    gCmd = "t3gold",    eKey = "t3Emb",    eCmd = "t3emb",    xKey = "t3Xp",    xCmd = "t3xp" },
+        { lbl = "Zone Objective",                  gKey = "zoneGold",  gCmd = "zonegold",  eKey = "zoneEmb",  eCmd = "zoneemb",  xKey = "zoneXp",  xCmd = "zonexp" },
+        { lbl = "Dungeon Objective",               gKey = "dunGold",   gCmd = "dungold",   eKey = "dunEmb",   eCmd = "dunemb",   xKey = "dunXp",   xCmd = "dunxp" },
+        { lbl = "Raid Objective",                  gKey = "raidGold",  gCmd = "raidgold",  eKey = "raidEmb",  eCmd = "raidemb",  xKey = "raidXp",  xCmd = "raidxp" },
+        { lbl = "Daily Contract",                  gKey = "dailyGold", gCmd = "dailygold", eKey = "dailyEmb", eCmd = "dailyemb", xKey = "dailyXp", xCmd = "dailyxp" },
     }
 
     for idx, rDef in ipairs(rewardRows) do
-        local yRow = -168 - (idx - 1) * 23
+        local yRow = -165 - (idx - 1) * 22
 
         local strip = tab3:CreateTexture(nil, "BACKGROUND")
         strip:SetPoint("TOPLEFT", 2, yRow + 3)
         strip:SetPoint("TOPRIGHT", -2, yRow + 3)
-        strip:SetHeight(21)
+        strip:SetHeight(20)
         if (idx % 2) == 0 then
             strip:SetTexture(0.12, 0.16, 0.22, 0.32)
         else
@@ -2138,7 +2234,7 @@ do
 
         local lbl = tab3:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         lbl:SetPoint("TOPLEFT", 6, yRow - 2)
-        lbl:SetWidth(176)
+        lbl:SetWidth(154)
         lbl:SetJustifyH("LEFT")
         lbl:SetText(rDef.lbl)
 
@@ -2149,14 +2245,14 @@ do
                 SendServerCmd(".gsobj set " .. rDef.gCmd .. " " .. tostring(v))
             end
         end
-        local ebG = CreateNumericBox(tab3, "GSO_Cfg_" .. rDef.gKey, 48, 5, SubG)
-        ebG:SetPoint("TOPLEFT", 188, yRow + 2)
+        local ebG = CreateNumericBox(tab3, "GSO_Cfg_" .. rDef.gKey, 44, 5, SubG)
+        ebG:SetPoint("TOPLEFT", 166, yRow + 2)
         UI.cfgBoxes[rDef.gKey] = ebG
 
         local bG = CreateFrame("Button", nil, tab3, "UIPanelButtonTemplate")
-        bG:SetSize(36, 18)
-        bG:SetPoint("LEFT", ebG, "RIGHT", 4, 0)
-        bG:SetText("Set")
+        bG:SetSize(28, 17)
+        bG:SetPoint("LEFT", ebG, "RIGHT", 2, 0)
+        bG:SetText("Ok")
         bG:SetScript("OnClick", SubG)
 
         local function SubE()
@@ -2166,23 +2262,40 @@ do
                 SendServerCmd(".gsobj set " .. rDef.eCmd .. " " .. tostring(v))
             end
         end
-        local ebE = CreateNumericBox(tab3, "GSO_Cfg_" .. rDef.eKey, 44, 3, SubE)
-        ebE:SetPoint("TOPLEFT", 322, yRow + 2)
+        local ebE = CreateNumericBox(tab3, "GSO_Cfg_" .. rDef.eKey, 36, 3, SubE)
+        ebE:SetPoint("TOPLEFT", 268, yRow + 2)
         UI.cfgBoxes[rDef.eKey] = ebE
 
         local bE = CreateFrame("Button", nil, tab3, "UIPanelButtonTemplate")
-        bE:SetSize(36, 18)
-        bE:SetPoint("LEFT", ebE, "RIGHT", 4, 0)
-        bE:SetText("Set")
+        bE:SetSize(28, 17)
+        bE:SetPoint("LEFT", ebE, "RIGHT", 2, 0)
+        bE:SetText("Ok")
         bE:SetScript("OnClick", SubE)
+
+        local function SubX()
+            local v = ParseInputNumber(UI.cfgBoxes[rDef.xKey], 0, 1000)
+            if v ~= nil then
+                OBJ.cfg[rDef.xKey] = v
+                SendServerCmd(".gsobj set " .. rDef.xCmd .. " " .. tostring(v))
+            end
+        end
+        local ebX = CreateNumericBox(tab3, "GSO_Cfg_" .. rDef.xKey, 44, 4, SubX)
+        ebX:SetPoint("TOPLEFT", 360, yRow + 2)
+        UI.cfgBoxes[rDef.xKey] = ebX
+
+        local bX = CreateFrame("Button", nil, tab3, "UIPanelButtonTemplate")
+        bX:SetSize(28, 17)
+        bX:SetPoint("LEFT", ebX, "RIGHT", 2, 0)
+        bX:SetText("Ok")
+        bX:SetScript("OnClick", SubX)
     end
 
-    -- Affix & Session Streak Multipliers (Full clear labels, zero contractions)
+    -- Affix, Session Streak & Passive Kill/Buff XP Multipliers
     local multHdr = tab3:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    multHdr:SetPoint("TOPLEFT", 4, -338)
-    multHdr:SetText("Affix & Session Streak Multipliers")
+    multHdr:SetPoint("TOPLEFT", 4, -326)
+    multHdr:SetText("Affix, Streak & Passive Kill / Buff XP Multipliers")
 
-    local function AddBonusPair(yOff, l1, k1, cmd1, min1, max1, l2, k2, cmd2, min2, max2)
+    local function AddBonusPair(yOff, l1, k1, cmd1, min1, max1, tip1, l2, k2, cmd2, min2, max2, tip2)
         local fs1 = tab3:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         fs1:SetPoint("TOPLEFT", 6, yOff)
         fs1:SetText(l1)
@@ -2195,17 +2308,26 @@ do
             end
         end
         local eb1 = CreateNumericBox(tab3, "GSO_Cfg_" .. k1, 42, 4, Sub1)
-        eb1:SetPoint("TOPLEFT", 122, yOff + 4)
+        eb1:SetPoint("TOPLEFT", 128, yOff + 4)
         UI.cfgBoxes[k1] = eb1
+        if tip1 then
+            eb1:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_TOP")
+                GameTooltip:AddLine(l1, 1, 0.85, 0.2)
+                GameTooltip:AddLine(tip1, 1, 1, 1, true)
+                GameTooltip:Show()
+            end)
+            eb1:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        end
 
         local b1 = CreateFrame("Button", nil, tab3, "UIPanelButtonTemplate")
-        b1:SetSize(36, 18)
-        b1:SetPoint("LEFT", eb1, "RIGHT", 4, 0)
+        b1:SetSize(34, 18)
+        b1:SetPoint("LEFT", eb1, "RIGHT", 3, 0)
         b1:SetText("Set")
         b1:SetScript("OnClick", Sub1)
 
         local fs2 = tab3:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        fs2:SetPoint("TOPLEFT", 218, yOff)
+        fs2:SetPoint("TOPLEFT", 224, yOff)
         fs2:SetText(l2)
 
         local function Sub2()
@@ -2216,28 +2338,47 @@ do
             end
         end
         local eb2 = CreateNumericBox(tab3, "GSO_Cfg_" .. k2, 42, 4, Sub2)
-        eb2:SetPoint("TOPLEFT", 358, yOff + 4)
+        eb2:SetPoint("TOPLEFT", 364, yOff + 4)
         UI.cfgBoxes[k2] = eb2
+        if tip2 then
+            eb2:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_TOP")
+                GameTooltip:AddLine(l2, 1, 0.85, 0.2)
+                GameTooltip:AddLine(tip2, 1, 1, 1, true)
+                GameTooltip:Show()
+            end)
+            eb2:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        end
 
         local b2 = CreateFrame("Button", nil, tab3, "UIPanelButtonTemplate")
-        b2:SetSize(36, 18)
-        b2:SetPoint("LEFT", eb2, "RIGHT", 4, 0)
+        b2:SetSize(34, 18)
+        b2:SetPoint("LEFT", eb2, "RIGHT", 3, 0)
         b2:SetText("Set")
         b2:SetScript("OnClick", Sub2)
     end
 
-    AddBonusPair(-358, "Affix Bonus (%):",  "bountyAffixPct", "bountyaffixpct", 0, 200, "2-Affix Extra Tokens:", "bountyAffixEmb", "bountyaffixemb", 0, 20)
-    AddBonusPair(-384, "Streak Bonus (%):", "streakPct",      "streakpct",      0, 100, "Max Streak Stacks:",    "streakMax",      "streakmax",      1, 20)
+    AddBonusPair(-346, "Affix Bonus (%):",  "bountyAffixPct", "bountyaffixpct", 0, 200,  nil,
+                       "2-Affix Extra Tokens:", "bountyAffixEmb", "bountyaffixemb", 0, 20, nil)
+    AddBonusPair(-371, "Streak Bonus (%):", "streakPct",      "streakpct",      0, 100,  nil,
+                       "Max Streak Stacks:",    "streakMax",      "streakmax",      1, 20, nil)
+    AddBonusPair(-396, "Kill Streak XP%:",  "killStreakXp",   "killstreakxp",   0, 100,
+                       "Passive bonus XP % on every creature kill per active Streak stack (0 = OFF).",
+                       "Bounty Kill XP%:",      "bountyKillXp",   "bountykillxp",   0, 500,
+                       "Bonus kill XP % on Bounties & Escorts (Escort 0.5x, T1 1x, T2 1.5x, T3 2x; 0 = OFF).")
+    AddBonusPair(-421, "Obj XP Buff (%):",  "xpBuffPct",      "xpbuffpct",      0, 200,
+                       "Temporary bonus XP % on kills & quests granted upon completing any Objective (0 = OFF).",
+                       "XP Buff Dur (s):",      "xpBuffDurSec",   "xpbuffdur",      0, 3600,
+                       "Duration in seconds of the temporary Objectives XP Buff (refreshed on each completion).")
 
     local rFoot = tab3:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    rFoot:SetPoint("TOPLEFT", 4, -418)
+    rFoot:SetPoint("TOPLEFT", 4, -452)
     rFoot:SetWidth(316)
     rFoot:SetJustifyH("LEFT")
-    rFoot:SetText("Custom Item Qty 0 matches each objective's Token count. Gold scales down below max level.")
+    rFoot:SetText("XP % multiplies QuestXP.dbc (100 = 1.0x). Passive XP bonuses require QuestXP ON & below max level.")
 
     local bRest3 = CreateFrame("Button", nil, tab3, "UIPanelButtonTemplate")
     bRest3:SetSize(120, 22)
-    bRest3:SetPoint("TOPRIGHT", -4, -418)
+    bRest3:SetPoint("TOPRIGHT", -4, -452)
     bRest3:SetText("Restore .conf")
     bRest3:SetScript("OnClick", function() SendServerCmd(".reload config") end)
 end
@@ -2348,25 +2489,170 @@ do
     end
 
     UI.optCBs = {
-        CreateOptCB(-24,  "Show Floating Objectives Tracker HUD", "showHUD", function() RefreshTrackerHUD() end),
-        CreateOptCB(-46,  "Lock Floating Tracker HUD position", "lockHUD"),
-        CreateOptCB(-68,  "Show Bounty Direction Arrow (cold-to-hot gradient)", "showArrow", function() RefreshBountyArrow(); RefreshTrackerHUD() end),
-        CreateOptCB(-90,  "Auto-hide Bounty Direction Arrow during combat", "hideArrowInCombat", function() RefreshBountyArrow() end),
-        CreateOptCB(-112, "Track nearby free world bounties with Arrow when idle", "trackFreeBounties", function() RefreshBountyArrow() end),
-        CreateOptCB(-134, "Lock Bounty Direction Arrow position", "lockArrow"),
-        CreateOptCB(-156, "Highlight exact Wanted Bounty GUID on creature tooltips", "showUnitTooltip"),
-        CreateOptCB(-178, "Show Objective Complete celebration toasts", "showToasts"),
-        CreateOptCB(-200, "Play sound on objective completion", "playSounds"),
-        CreateOptCB(-222, "Show Minimap button", "showMinimap", function(val)
+        CreateOptCB(-19,  "Show Floating Objectives Tracker HUD", "showHUD", function() RefreshTrackerHUD() end),
+        CreateOptCB(-38,  "Lock Floating Tracker HUD position", "lockHUD"),
+        CreateOptCB(-57,  "Show Bounty Direction Arrow (cold-to-hot gradient)", "showArrow", function() RefreshBountyArrow(); RefreshTrackerHUD() end),
+        CreateOptCB(-76,  "Auto-hide Bounty Direction Arrow during combat", "hideArrowInCombat", function() RefreshBountyArrow() end),
+        CreateOptCB(-95,  "Track nearby free world bounties with Arrow when idle", "trackFreeBounties", function() RefreshBountyArrow() end),
+        CreateOptCB(-114, "Lock Bounty Direction Arrow position", "lockArrow"),
+        CreateOptCB(-133, "Highlight exact Wanted Bounty GUID on creature tooltips", "showUnitTooltip"),
+        CreateOptCB(-152, "Show Objective Complete celebration toasts", "showToasts"),
+        CreateOptCB(-171, "Play sound on objective completion", "playSounds"),
+        CreateOptCB(-190, "Enable Boss Camera Shake visual effect (Client)", "enableScreenShake", function(val)
+            if not val then ResetWorldFrameShake() end
+        end),
+        CreateOptCB(-209, "Show Minimap button", "showMinimap", function(val)
             if GSO_MinimapButton then
                 if val then GSO_MinimapButton:Show() else GSO_MinimapButton:Hide() end
             end
         end),
     }
 
+    -- Client Shake Strength % + Instant Test Buttons
+    local csLbl = tab5:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    csLbl:SetPoint("TOPLEFT", 6, -237)
+    csLbl:SetText("Client Shake %:")
+
+    local function SubClientShake()
+        local v = ParseInputNumber(UI.clientShakeBox, 25, 250)
+        if v ~= nil and GlobalScalingObjectivesUIDB then
+            GlobalScalingObjectivesUIDB.shakeStrengthPct = v
+            PrintMsg("Client Camera Shake strength set to " .. tostring(v) .. "%.")
+        end
+    end
+    UI.clientShakeBox = CreateNumericBox(tab5, "GSO_ClientShakeBox", 42, 3, SubClientShake)
+    UI.clientShakeBox:SetPoint("TOPLEFT", 104, -233)
+
+    local bSetCS = CreateFrame("Button", nil, tab5, "UIPanelButtonTemplate")
+    bSetCS:SetSize(36, 18)
+    bSetCS:SetPoint("LEFT", UI.clientShakeBox, "RIGHT", 4, 0)
+    bSetCS:SetText("Set")
+    bSetCS:SetScript("OnClick", SubClientShake)
+
+    local bTestShake = CreateFrame("Button", nil, tab5, "UIPanelButtonTemplate")
+    bTestShake:SetSize(96, 20)
+    bTestShake:SetPoint("LEFT", bSetCS, "RIGHT", 12, 0)
+    bTestShake:SetText("|cffffaa33Test Shake|r")
+    bTestShake:SetScript("OnClick", function()
+        if OBJ.synced then
+            SendServerCmd(".gsobj set testshake")
+        else
+            StartClientCameraShake(10.5, 1200, 28)
+        end
+    end)
+
+    local testWeatherCycleIdx = 0
+    local testWeatherCycle = { { id = 1, name = "Rain" }, { id = 2, name = "Snow" }, { id = 3, name = "Sandstorm" }, { id = 86, name = "Thunders" }, { id = 0, name = "Fade Out (Clear)" } }
+    local bTestWeather = CreateFrame("Button", nil, tab5, "UIPanelButtonTemplate")
+    bTestWeather:SetSize(142, 20)
+    bTestWeather:SetPoint("LEFT", bTestShake, "RIGHT", 6, 0)
+    bTestWeather:SetText("|cff66eeffTest Weather|r")
+    bTestWeather:SetScript("OnClick", function()
+        testWeatherCycleIdx = (testWeatherCycleIdx % #testWeatherCycle) + 1
+        local w = testWeatherCycle[testWeatherCycleIdx]
+        SendServerCmd(".gsobj set testweather " .. tostring(w.id))
+        bTestWeather:SetText("|cff66eeffTest: " .. w.name .. "|r")
+    end)
+    bTestWeather:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine("Test Smooth Weather Cycle", 0.4, 0.9, 1.0)
+        GameTooltip:AddLine("Cycles Rain -> Snow -> Sandstorm -> Thunders -> Fade Out using your live FadeIn/FadeOut/Steps config.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    bTestWeather:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+    -- Atmosphere FX Server Tuning Panel (WeatherVibe-style Smooth Weather & Camera Shake)
+    local fxBox = CreateFrame("Frame", nil, tab5)
+    fxBox:SetPoint("TOPLEFT", 2, -260)
+    fxBox:SetPoint("TOPRIGHT", -2, -260)
+    fxBox:SetHeight(128)
+    ApplyBackdrop(fxBox, 0.72, 0.25, 0.65, 0.90)
+
+    local fxHdr = fxBox:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    fxHdr:SetPoint("TOPLEFT", 8, -6)
+    fxHdr:SetText("Atmosphere FX — Smooth Weather & Camera Shake (Server RAM)")
+
+    UI.fxWeatherBtn = CreateFrame("Button", nil, fxBox, "UIPanelButtonTemplate")
+    UI.fxWeatherBtn:SetSize(136, 20)
+    UI.fxWeatherBtn:SetPoint("TOPLEFT", 8, -22)
+    UI.fxWeatherBtn:SetScript("OnClick", function() SendServerCmd(".gsobj set weather") end)
+
+    UI.fxShakeBtn = CreateFrame("Button", nil, fxBox, "UIPanelButtonTemplate")
+    UI.fxShakeBtn:SetSize(142, 20)
+    UI.fxShakeBtn:SetPoint("LEFT", UI.fxWeatherBtn, "RIGHT", 6, 0)
+    UI.fxShakeBtn:SetScript("OnClick", function() SendServerCmd(".gsobj set shake") end)
+
+    UI.fxAllT3Btn = CreateFrame("Button", nil, fxBox, "UIPanelButtonTemplate")
+    UI.fxAllT3Btn:SetSize(142, 20)
+    UI.fxAllT3Btn:SetPoint("LEFT", UI.fxShakeBtn, "RIGHT", 6, 0)
+    UI.fxAllT3Btn:SetScript("OnClick", function() SendServerCmd(".gsobj set shaket3") end)
+
+    local function AddFxNum(xLbl, yOff, lbl, boxX, boxW, cfgKey, cmd, minV, maxV)
+        local fs = fxBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        fs:SetPoint("TOPLEFT", xLbl, yOff)
+        fs:SetText(lbl)
+        local function Sub()
+            local v = ParseInputNumber(UI.cfgBoxes[cfgKey], minV, maxV)
+            if v ~= nil then
+                OBJ.cfg[cfgKey] = v
+                SendServerCmd(".gsobj set " .. cmd .. " " .. tostring(v))
+            end
+        end
+        local eb = CreateNumericBox(fxBox, "GSO_Fx_" .. cfgKey, boxW, 5, Sub)
+        eb:SetPoint("TOPLEFT", boxX, yOff + 4)
+        UI.cfgBoxes[cfgKey] = eb
+        local btn = CreateFrame("Button", nil, fxBox, "UIPanelButtonTemplate")
+        btn:SetSize(30, 18)
+        btn:SetPoint("LEFT", eb, "RIGHT", 2, 0)
+        btn:SetText("Ok")
+        btn:SetScript("OnClick", Sub)
+    end
+
+    AddFxNum(8,   -50, "In(s):",   46,  32, "weatherInSec",  "weatherin",    0,   30)
+    AddFxNum(122, -50, "Out(s):",  168, 32, "weatherOutSec", "weatherout",   0,   30)
+    AddFxNum(242, -50, "Steps:",   284, 30, "weatherSteps",  "weathersteps", 1,   12)
+    AddFxNum(350, -50, "W%:",      376, 34, "weatherPct",    "weatherpct",   20,  150)
+
+    AddFxNum(8,   -76, "Shk%:",    48,  38, "shakePct",      "shakepct",     10,  300)
+    AddFxNum(132, -76, "Dur(ms):", 186, 44, "shakeDurMs",    "shakedur",     300, 5000)
+    AddFxNum(278, -76, "Pulses:",  326, 30, "shakePulses",   "shakepulses",  1,   5)
+
+    local evLbl = fxBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    evLbl:SetPoint("TOPLEFT", 8, -103)
+    evLbl:SetText("Shake On:")
+
+    UI.fxEvBtns = {}
+    local evDefs = {
+        { bit = 1, lbl = "Spawn", w = 64 },
+        { bit = 2, lbl = "Aggro", w = 64 },
+        { bit = 4, lbl = "50% HP", w = 68 },
+        { bit = 8, lbl = "Death", w = 64 },
+    }
+    local evX = 76
+    for _, ed in ipairs(evDefs) do
+        local eb = CreateFrame("Button", nil, fxBox, "UIPanelButtonTemplate")
+        eb:SetSize(ed.w, 19)
+        eb:SetPoint("TOPLEFT", evX, -99)
+        eb:SetScript("OnClick", function()
+            local cur = OBJ.cfg.shakeEvents or 7
+            local nxt = HasBit(cur, ed.bit) and (cur - ed.bit) or (cur + ed.bit)
+            OBJ.cfg.shakeEvents = nxt
+            SendServerCmd(".gsobj set shakeevents " .. tostring(nxt))
+            if RefreshPanelUI then RefreshPanelUI() end
+        end)
+        UI.fxEvBtns[ed.bit] = { btn = eb, lbl = ed.lbl }
+        evX = evX + ed.w + 4
+    end
+
+    local bFxRest = CreateFrame("Button", nil, fxBox, "UIPanelButtonTemplate")
+    bFxRest:SetSize(74, 19)
+    bFxRest:SetPoint("TOPRIGHT", -8, -99)
+    bFxRest:SetText("Reset")
+    bFxRest:SetScript("OnClick", function() SendServerCmd(".reload config") end)
+
     UI.btnDemo = CreateFrame("Button", nil, tab5, "UIPanelButtonTemplate")
-    UI.btnDemo:SetSize(208, 22)
-    UI.btnDemo:SetPoint("TOPLEFT", 4, -258)
+    UI.btnDemo:SetSize(214, 21)
+    UI.btnDemo:SetPoint("TOPLEFT", 4, -394)
     UI.btnDemo:SetText("Preview HUD, Arrow & Toast")
     UI.btnDemo:SetScript("OnClick", function()
         OBJ.demoMode = not OBJ.demoMode
@@ -2374,14 +2660,16 @@ do
         RefreshBountyArrow()
         if OBJ.demoMode then
             ShowCompletionToast("T3 Nemesis", "Khepri-Ra [Flamebound, Thornguard]", 180, 6, 0, 1)
+            StartClientCameraShake(10.5, 1200, 28)
         end
     end)
 
     UI.btnResetPos = CreateFrame("Button", nil, tab5, "UIPanelButtonTemplate")
-    UI.btnResetPos:SetSize(202, 22)
+    UI.btnResetPos:SetSize(214, 21)
     UI.btnResetPos:SetPoint("LEFT", UI.btnDemo, "RIGHT", 8, 0)
     UI.btnResetPos:SetText("Reset All Window Positions")
     UI.btnResetPos:SetScript("OnClick", function()
+        ResetWorldFrameShake()
         trackerHUD:ClearAllPoints()
         trackerHUD:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", -220, -530)
         bountyArrow:ClearAllPoints()
@@ -2397,10 +2685,10 @@ do
     end)
 
     local cmdHint = tab5:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    cmdHint:SetPoint("TOPLEFT", 4, -292)
-    cmdHint:SetWidth(424)
+    cmdHint:SetPoint("TOPLEFT", 4, -420)
+    cmdHint:SetWidth(444)
     cmdHint:SetJustifyH("LEFT")
-    cmdHint:SetText("Slash commands: /gsobj (or /gso) | /gsobj presets (or bestiary) | /gsobj config | /gsobj affixes [all|none|name] | /gsobj arrow | /gsobj rewards | /gsobj stats | /gsobj hud | /gsobj bounty [1|2|3|preset] | /gsobj demo")
+    cmdHint:SetText("Slash: /gsobj | presets | config | affixes | arrow | rewards | stats | fx | testshake | testweather [1|2|3|86|0] | hud | bounty | demo")
 end
 
 RefreshPanelUI = function()
@@ -2452,10 +2740,13 @@ RefreshPanelUI = function()
         UI.actInstLine:SetText("|cff888888[Instance] Enter any Dungeon or Raid to start an instance objective.|r")
     end
 
-    UI.actStreakLine:SetText(string.format("Streak: |cffffd700x%d|r (+%d%%, max x%d) | Mode: %s | %s",
+    local actXpRem = math.max(0, math.floor((st.xpBuffEndAt or 0) - GetTime()))
+    local actXpStr = (c.xp and (st.xpBuffPct or 0) > 0 and actXpRem > 0)
+        and string.format(" | |cffcc88ffXP+%d%% (%s)|r", st.xpBuffPct, FormatCountdown(actXpRem, false))
+        or ""
+    UI.actStreakLine:SetText(string.format("Streak: |cffffd700x%d|r (+%d%%, max x%d)%s | %s",
         st.streak, c.streak and (st.streak * c.streakPct) or 0, c.streakMax,
-        c.tempsummon and "|cff66eeffNemesis|r" or "|cffffaa33Promote|r",
-        c.enable and "|cff40ff80ON|r" or "|cffff4444OFF|r"))
+        actXpStr, c.enable and "|cff40ff80ON|r" or "|cffff4444OFF|r"))
 
     for i = 1, 3 do
         local d = OBJ.dailies[i]
@@ -2609,10 +2900,24 @@ RefreshPanelUI = function()
         RefreshPresetBrowser()
     end
 
-    -- Tab 7: Options
+    -- Tab 7: Options & Atmosphere FX
     if GlobalScalingObjectivesUIDB then
         for _, cb in ipairs(UI.optCBs) do
             cb:SetChecked(GlobalScalingObjectivesUIDB[cb.dbKey] and true or false)
+        end
+        SyncEditBoxText(UI.clientShakeBox, tostring(GlobalScalingObjectivesUIDB.shakeStrengthPct or 100))
+    end
+    FormatToggleBtn(UI.fxWeatherBtn, "Weather", c.weatherOn)
+    FormatToggleBtn(UI.fxShakeBtn,   "CamShake", c.shakeOn)
+    FormatToggleBtn(UI.fxAllT3Btn,   "All T3 Shk", c.shakeAllT3)
+    if UI.fxEvBtns then
+        local evM = c.shakeEvents or 7
+        for bitVal, entry in pairs(UI.fxEvBtns) do
+            if HasBit(evM, bitVal) then
+                entry.btn:SetText("|cff40ff80" .. entry.lbl .. "|r")
+            else
+                entry.btn:SetText("|cff888888" .. entry.lbl .. "|r")
+            end
         end
     end
 end
@@ -2881,6 +3186,37 @@ local function HandleAddonMessage(msg)
         if p[9] and p[9] ~= "" then OBJ.cfg.afxStormReapply  = tonumber(p[9]) or 0 end
         RefreshAllViews()
 
+    elseif tag == "CFG5" then
+        OBJ.cfg.weatherOn     = (tonumber(p[2]) == 1)
+        OBJ.cfg.weatherInSec  = tonumber(p[3]) or 6
+        OBJ.cfg.weatherOutSec = tonumber(p[4]) or 8
+        OBJ.cfg.weatherSteps  = tonumber(p[5]) or 5
+        OBJ.cfg.weatherPct    = tonumber(p[6]) or 100
+        OBJ.cfg.shakeOn       = (tonumber(p[7]) == 1)
+        OBJ.cfg.shakePct      = tonumber(p[8]) or 100
+        OBJ.cfg.shakeDurMs    = tonumber(p[9]) or 1200
+        OBJ.cfg.shakePulses   = tonumber(p[10]) or 2
+        OBJ.cfg.shakeEvents   = tonumber(p[11]) or 7
+        OBJ.cfg.shakeAllT3    = (tonumber(p[12]) == 1)
+        RefreshAllViews()
+
+    elseif tag == "CFG6" then
+        OBJ.cfg.zoneXp       = tonumber(p[2]) or 100
+        OBJ.cfg.t1Xp         = tonumber(p[3]) or 100
+        OBJ.cfg.t2Xp         = tonumber(p[4]) or 150
+        OBJ.cfg.t3Xp         = tonumber(p[5]) or 225
+        OBJ.cfg.dunXp        = tonumber(p[6]) or 150
+        OBJ.cfg.raidXp       = tonumber(p[7]) or 250
+        OBJ.cfg.dailyXp      = tonumber(p[8]) or 125
+        OBJ.cfg.killStreakXp = tonumber(p[9]) or 5
+        OBJ.cfg.bountyKillXp = tonumber(p[10]) or 50
+        OBJ.cfg.xpBuffPct    = tonumber(p[11]) or 15
+        OBJ.cfg.xpBuffDurSec = tonumber(p[12]) or 600
+        RefreshAllViews()
+
+    elseif tag == "SHAKE" then
+        StartClientCameraShake(tonumber(p[2]) or 10, tonumber(p[3]) or 1200, tonumber(p[4]) or 28)
+
     elseif tag == "ZONE" then
         OBJ.synced         = true
         OBJ.zone.active    = (tonumber(p[2]) == 1)
@@ -3015,6 +3351,11 @@ local function HandleAddonMessage(msg)
         OBJ.stats.dailies   = tonumber(p[7]) or 0
         OBJ.stats.gold      = tonumber(p[8]) or 0
         OBJ.stats.emblems   = tonumber(p[9]) or 0
+        if p[10] and p[10] ~= "" then
+            OBJ.stats.xpBuffPct = tonumber(p[10]) or 0
+            local remS = tonumber(p[11]) or 0
+            OBJ.stats.xpBuffEndAt = (remS > 0) and (GetTime() + remS) or 0
+        end
         RefreshAllViews()
 
     elseif tag == "COMPLETE" then
@@ -3066,6 +3407,7 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2)
         InitSavedVariables()
         SelectTab(1)
     elseif event == "PLAYER_ENTERING_WORLD" then
+        ResetWorldFrameShake()
         pendingSyncAt = GetTime() + 2.4
     elseif event == "ZONE_CHANGED_NEW_AREA" then
         pendingSyncAt = GetTime() + 1.3
@@ -3148,6 +3490,7 @@ do
         { label = "Highlight exact Wanted Bounty GUID on tooltips",   dbKey = "showUnitTooltip" },
         { label = "Show Objective Complete celebration toasts",       dbKey = "showToasts" },
         { label = "Play sound on objective completion",               dbKey = "playSounds" },
+        { label = "Enable Boss Camera Shake visual effect",           dbKey = "enableScreenShake", isShake = true },
         { label = "Show Minimap button",                              dbKey = "showMinimap", isMinimap = true },
     }
 
@@ -3167,6 +3510,7 @@ do
             end
             if def.isHUD then RefreshTrackerHUD() end
             if def.isArrow then RefreshBountyArrow(); RefreshTrackerHUD() end
+            if def.isShake and not val then ResetWorldFrameShake() end
             if panel:IsShown() then RefreshPanelUI() end
         end)
         UI.bpCheckboxes[idx] = cb
@@ -3174,7 +3518,7 @@ do
 
     local bpDemoBtn = CreateFrame("Button", nil, blizzPanel, "UIPanelButtonTemplate")
     bpDemoBtn:SetSize(172, 22)
-    bpDemoBtn:SetPoint("TOPLEFT", bpOptHdr, "BOTTOMLEFT", 0, -224)
+    bpDemoBtn:SetPoint("TOPLEFT", bpOptHdr, "BOTTOMLEFT", 0, -246)
     bpDemoBtn:SetText("Preview Tracker & Toast")
     bpDemoBtn:SetScript("OnClick", function() UI.btnDemo:Click() end)
 
@@ -3228,6 +3572,12 @@ SlashCmdList["GSOUI"] = function(msg)
         SelectTab(5); panel:Show()
     elseif cmd == "stats" or cmd == "packs" then
         SelectTab(6); panel:Show()
+    elseif cmd == "fx" or cmd == "options" or cmd == "weather" or cmd == "shake" then
+        SelectTab(7); panel:Show()
+    elseif cmd == "testshake" then
+        if arg and arg ~= "" then SendServerCmd(".gsobj set testshake " .. arg) else SendServerCmd(".gsobj set testshake") end
+    elseif cmd == "testweather" then
+        if arg and arg ~= "" then SendServerCmd(".gsobj set testweather " .. arg) else SendServerCmd(".gsobj set testweather 1") end
     elseif cmd == "hud" then
         GlobalScalingObjectivesUIDB.showHUD = not GlobalScalingObjectivesUIDB.showHUD
         RefreshTrackerHUD()
