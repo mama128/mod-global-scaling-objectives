@@ -1,7 +1,7 @@
 [worldserver]
 [GlobalScalingObjectives]
 # ==============================================================================
-# MOD-GLOBAL-SCALING-OBJECTIVES v2.1.1 (AzerothCore 3.3.5a)
+# MOD-GLOBAL-SCALING-OBJECTIVES v2.3.0 (AzerothCore 3.3.5a)
 # Dynamic Overworld Zone Objectives, 3-Tier TempSummon Nemesis Bounties with
 # BlankAI, Multi-Boss Councils (2-10 linked bosses with optional SharedHealth),
 # double-ring themed Escorts, countdown timers (in-combat grace), community .ini
@@ -127,18 +127,77 @@ GlobalScalingObjectives.Bounty.Tier2.RedPct = 30
 GlobalScalingObjectives.Bounty.Tier3.DmgPct = 35
 GlobalScalingObjectives.Bounty.Tier3.RedPct = 45
 
-# --- Semi-Boss Champion Traits (distinct from mod-epic-bosses Dungeon/Raid affixes) ---
-#   flamebound  - Fire Aura (46231): 15 yd Fire Nova every ~7s
-#   frostborn   - Frost Armor (12544): 15 yd Frost pulse + visual burst
-#   thornguard  - Thorns (467): extra -10% dmg taken + 15% melee thorns reflect
-#   stormcaller - Charged Glow (23511): Chain Lightning up to 3 players (35 yd)
-#   shadowveil  - Shadowform (16567): 3.5s Shadow Shroud (-35% dmg taken) + Shadow lash
-#   venomous    - Toxic Aura (22577): melee Venom (-12% dmg dealt 4s) + 15 yd Toxic splash
+# --- 8 Overworld Champion Affixes (distinct from mod-epic-bosses Dungeon/Raid affixes) ---
+#   flamebound  - Fire Aura (46231): 15 yd Fire Nova + Ignite Burn DoT every 2s
+#   frostborn   - Frost Armor (12544, reapplies 20s if dispelled): 15 yd Frost Nova + Cast Speed Slow
+#   thornguard  - Level-scaled Thorns (467..53307, reapplies 20s if dispelled): Dmg Red + Melee Reflect
+#   stormcaller - Level-scaled Lightning Shield (9 charges): Thunderstorm AoE + Knockback at 0 charges, reapplies after delay
+#   shadowveil  - Shadowform (16567): Periodic Shadow Shroud (Dmg Red + Magic Spell Reflect) + Shadow Lash
+#   venomous    - Toxic Aura (22577): Stackable cleansable Poison DoT + Melee Venom (-12% dmg) + Expose Armor
+#   arcanebound - Arcane Aura (45512): 20 yd Arcane Explosion + Mind Warp (+100% Spell Mana Cost debuff)
+#   tidecaller  - Water Shield (52127, reapplies 20s): Summons killable Healing Tide Totem healing the boss group
 GlobalScalingObjectives.Bounty.Affixes.Enable = 1
 GlobalScalingObjectives.Bounty.Affixes.Count = 1
 GlobalScalingObjectives.Bounty.Affixes.Pool = "all"
 GlobalScalingObjectives.Bounty.Affixes.RewardBonusPct = 25
 GlobalScalingObjectives.Bounty.Affixes.BonusEmblems = 1
+
+# Delay (ms) before a boss re-applies dispelled Thorns, Frost Armor, or Water Shield (0 = never reapply, 1000-120000)
+GlobalScalingObjectives.Bounty.Affixes.DispelReapplyDelayMs = 20000
+
+# --- Fine-Grained Live-Tunable Parameters for All 8 Bounty Affixes ---
+# Thornguard (Level-scaled Thorns + Physical Melee Reflect)
+GlobalScalingObjectives.Bounty.Affixes.Thornguard.DamageRedPct    = 10
+GlobalScalingObjectives.Bounty.Affixes.Thornguard.ReflectPct      = 5
+GlobalScalingObjectives.Bounty.Affixes.Thornguard.ReflectCapPctHP = 5
+
+# Shadowveil (Periodic Shadow Shroud + Magic Spell Reflect + Tank Lash)
+GlobalScalingObjectives.Bounty.Affixes.Shadowveil.DurationMs       = 3500
+GlobalScalingObjectives.Bounty.Affixes.Shadowveil.CooldownMs       = 7000
+GlobalScalingObjectives.Bounty.Affixes.Shadowveil.DamageRedPct     = 35
+GlobalScalingObjectives.Bounty.Affixes.Shadowveil.SpellReflectPct  = 5
+GlobalScalingObjectives.Bounty.Affixes.Shadowveil.ReflectCapPctHP  = 5
+GlobalScalingObjectives.Bounty.Affixes.Shadowveil.LashPctHP        = 5.0
+
+# Frostborn (Frost Nova + Cast-Speed Slow)
+GlobalScalingObjectives.Bounty.Affixes.Frostborn.PulsePctHP        = 5.0
+GlobalScalingObjectives.Bounty.Affixes.Frostborn.CastSlowPct       = 35
+GlobalScalingObjectives.Bounty.Affixes.Frostborn.CastSlowDurationMs = 5000
+
+# Stormcaller (9-Charge Lightning Shield -> Thunderstorm Discharge + Knockback)
+GlobalScalingObjectives.Bounty.Affixes.Stormcaller.Charges         = 9
+GlobalScalingObjectives.Bounty.Affixes.Stormcaller.DischargePctHP  = 8.0
+GlobalScalingObjectives.Bounty.Affixes.Stormcaller.DischargeRadius = 20.0
+GlobalScalingObjectives.Bounty.Affixes.Stormcaller.KnockbackYards  = 20.0
+# Delay (ms) before Stormcaller re-applies Lightning Shield after 0 charges/dispel (0 = never reapply, 1000-120000)
+GlobalScalingObjectives.Bounty.Affixes.Stormcaller.ReapplyDelayMs  = 8000
+
+# Venomous (Stackable Cleansable Poison DoT + Tank Armor Shred)
+GlobalScalingObjectives.Bounty.Affixes.Venomous.SplashPctHP        = 3.0
+GlobalScalingObjectives.Bounty.Affixes.Venomous.PoisonPctPerStack  = 1.5
+GlobalScalingObjectives.Bounty.Affixes.Venomous.MaxStacks          = 5
+GlobalScalingObjectives.Bounty.Affixes.Venomous.PoisonDurationMs   = 10000
+GlobalScalingObjectives.Bounty.Affixes.Venomous.ArmorRedPct        = 20
+GlobalScalingObjectives.Bounty.Affixes.Venomous.ArmorRedDurationMs = 8000
+
+# Flamebound (Fire Nova + Ignite Burn DoT)
+GlobalScalingObjectives.Bounty.Affixes.Flamebound.NovaPctHP        = 6.0
+GlobalScalingObjectives.Bounty.Affixes.Flamebound.BurnPctPerTick   = 3.0
+GlobalScalingObjectives.Bounty.Affixes.Flamebound.BurnDurationMs   = 6000
+
+# Arcanebound (Arcane Explosion + Mind Warp Mana Cost Debuff)
+GlobalScalingObjectives.Bounty.Affixes.Arcanebound.ExplosionPctHP    = 5.0
+GlobalScalingObjectives.Bounty.Affixes.Arcanebound.ExplosionRadius   = 20.0
+GlobalScalingObjectives.Bounty.Affixes.Arcanebound.ManaCostPct       = 100
+GlobalScalingObjectives.Bounty.Affixes.Arcanebound.ManaCostDurationMs = 5000
+
+# Tidecaller (Summons Killable Healing Tide Totem Healing Boss/Council/Escorts)
+GlobalScalingObjectives.Bounty.Affixes.Tidecaller.TotemCooldownMs  = 20000
+GlobalScalingObjectives.Bounty.Affixes.Tidecaller.TotemDurationMs  = 15000
+GlobalScalingObjectives.Bounty.Affixes.Tidecaller.TotemHpPct       = 10
+GlobalScalingObjectives.Bounty.Affixes.Tidecaller.PulseIntervalMs  = 3000
+GlobalScalingObjectives.Bounty.Affixes.Tidecaller.HealPct          = 3.0
+GlobalScalingObjectives.Bounty.Affixes.Tidecaller.HealRadius       = 40.0
 
 # ==============================================================================
 # 3. DUNGEON & RAID OBJECTIVES
@@ -160,7 +219,20 @@ GlobalScalingObjectives.Daily.Count = 3
 # 5. REWARDS (PER TIER) & SESSION STREAK BONUS
 # ==============================================================================
 # Emblem / Token ItemID awarded on completion (49426 = Emblem of Frost, 47241 = Triumph, 0 = disable)
-GlobalScalingObjectives.Rewards.EmblemItemId = 49426
+# Currency presets: 40752 (Heroism), 40753 (Valor), 45624 (Conquest), 47241 (Triumph), 49426 (Frost), 29434 (TBC Badge of Justice), 0 (Disabled)
+GlobalScalingObjectives.Rewards.EmblemItemId = 0
+
+# Optional Custom Item Reward (extra item granted alongside Emblems/Badges, or replacing them)
+#   Id        : Any valid WoW 3.3.5a Item ID (0 = disabled)
+#   Count     : 0 = match objective's Emblem/Badge amount, 1-100 = fixed quantity per completion
+#   ChancePct : 1-100% drop chance per completed objective
+#   Mode      : 0 = Add alongside Emblem/Badge, 1 = Replace Emblem/Badge on matching objectives
+#   Scope     : 0 = All Objectives, 1 = Bounties Only, 2 = Dungeons, Raids & Tier 3 Nemesis Only, 3 = Non-Bounty Only (Zone/Dun/Raid/Daily)
+GlobalScalingObjectives.Rewards.CustomItem.Id        = 0
+GlobalScalingObjectives.Rewards.CustomItem.Count     = 1
+GlobalScalingObjectives.Rewards.CustomItem.ChancePct = 100
+GlobalScalingObjectives.Rewards.CustomItem.Mode      = 0
+GlobalScalingObjectives.Rewards.CustomItem.Scope     = 0
 GlobalScalingObjectives.Rewards.XP.Enable = 1
 
 GlobalScalingObjectives.Rewards.Zone.Gold = 25

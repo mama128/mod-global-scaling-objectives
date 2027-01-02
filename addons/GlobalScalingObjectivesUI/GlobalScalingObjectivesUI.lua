@@ -1,5 +1,5 @@
 --------------------------------------------------------------------------------
--- GlobalScalingObjectivesUI (WoW 3.3.5a Companion Addon v2.1.0)
+-- GlobalScalingObjectivesUI (WoW 3.3.5a Companion Addon v2.3.0)
 -- Zero MPQ / Zero SQL - Real-time sync via CHAT_MSG_ADDON (prefix "GSO")
 --------------------------------------------------------------------------------
 
@@ -12,25 +12,54 @@ local TIER_LABELS = {
     [3] = { name = "Nemesis",    color = "|cffff4444", short = "T3" },
 }
 
+local CURRENCY_PRESETS = {
+    { id = 40752, short = "Heroism",          full = "Emblem of Heroism",  req = "WotLK (Lv 80+)" },
+    { id = 40753, short = "Valor",            full = "Emblem of Valor",    req = "WotLK (Lv 80+)" },
+    { id = 45624, short = "Conquest",         full = "Emblem of Conquest", req = "WotLK (Lv 80+)" },
+    { id = 47241, short = "Triumph",          full = "Emblem of Triumph",  req = "WotLK (Lv 80+)" },
+    { id = 49426, short = "Frost",            full = "Emblem of Frost",    req = "WotLK (Lv 80+)" },
+    { id = 29434, short = "Badge of Justice", full = "Badge of Justice",   req = "TBC (Lv 70+)"   },
+    { id = 0,     short = "None (Off)",       full = "Disabled (Gold/XP)", req = "No currency"    },
+}
+
+local function GetCurrencyNameById(id)
+    id = tonumber(id) or 0
+    for _, cp in ipairs(CURRENCY_PRESETS) do
+        if cp.id == id then return cp.full end
+    end
+    if id > 0 and GetItemInfo then
+        local nm = GetItemInfo(id)
+        if nm then return nm end
+    end
+    return (id == 0) and "None" or ("Item #" .. tostring(id))
+end
+
 local BOUNTY_AFFIXES = {
-    { bit = 1,  name = "Flamebound",  color = "|cffff6622" },
-    { bit = 2,  name = "Frostborn",   color = "|cff66ccff" },
-    { bit = 4,  name = "Thornguard",  color = "|cffffd700" },
-    { bit = 8,  name = "Stormcaller", color = "|cff88aaff" },
-    { bit = 16, name = "Shadowveil",  color = "|cffcc66ff" },
-    { bit = 32, name = "Venomous",    color = "|cff66ee44" },
+    { bit = 1,   tok = "flamebound",  name = "Flamebound",  color = "|cffff6622", desc = "Periodic Fire Nova (15 yd) + Ignite Burn DoT every 2s." },
+    { bit = 2,   tok = "frostborn",   name = "Frostborn",   color = "|cff66ccff", desc = "Frost Armor (reapplies after Dispel Delay if dispelled) + Frost Nova slowing cast speed." },
+    { bit = 4,   tok = "thornguard",  name = "Thornguard",  color = "|cffffd700", desc = "Level-scaled Thorns (reapplies after Dispel Delay if dispelled) + damage reduction & melee reflect." },
+    { bit = 8,   tok = "stormcaller", name = "Stormcaller", color = "|cff88aaff", desc = "9-charge Lightning Shield: triggers Thunderstorm AoE + knockback at 0 charges, then reapplies after Storm Delay." },
+    { bit = 16,  tok = "shadowveil",  name = "Shadowveil",  color = "|cffcc66ff", desc = "Periodic Shadow Shroud (-35% dmg taken, magic spell reflect) + Shadow Lash on tank." },
+    { bit = 32,  tok = "venomous",    name = "Venomous",    color = "|cff66ee44", desc = "Stackable Poison DoT (cleansable), -12% attacker dmg & Expose Armor on melee hits." },
+    { bit = 64,  tok = "arcanebound", name = "Arcanebound", color = "|cffff66dd", desc = "Arcane Explosion (20 yd) + Mind Warp (+100% spell mana cost debuff)." },
+    { bit = 128, tok = "tidecaller",  name = "Tidecaller",  color = "|cff33ddcc", desc = "Water Shield (reapplies after Dispel Delay) + summons killable Healing Tide Totem healing the boss group." },
 }
 
 local DEFAULT_DB = {
-    showMinimap     = true,
-    minimapAngle    = 135,
-    showHUD         = true,
-    lockHUD         = false,
-    showUnitTooltip = true,
-    showToasts      = true,
-    playSounds      = true,
-    hudPoint        = { "TOPRIGHT", "UIParent", "TOPRIGHT", -220, -530 },
-    panelPoint      = { "CENTER",   "UIParent", "CENTER",   0,    0    },
+    showMinimap       = true,
+    minimapAngle      = 135,
+    showHUD           = true,
+    lockHUD           = false,
+    showArrow         = true,
+    lockArrow         = false,
+    hideArrowInCombat = true,
+    trackFreeBounties = true,
+    showUnitTooltip   = true,
+    showToasts        = true,
+    playSounds        = true,
+    hudPoint          = { "TOPRIGHT", "UIParent", "TOPRIGHT", -220, -530 },
+    arrowPoint        = { "TOP",      "UIParent", "TOP",      0,    -96  },
+    panelPoint        = { "CENTER",   "UIParent", "CENTER",   0,    0    },
 }
 
 local OBJ = {
@@ -42,8 +71,17 @@ local OBJ = {
         bounty          = true,
         bountyAffix     = true,
         bountyAffixCnt  = 1,
+        affixPoolMask   = 255,
         bountyAffixPct  = 25,
         bountyAffixEmb  = 1,
+        afxThornRefl    = 5,
+        afxShadowRefl   = 5,
+        afxStormKb      = 20,
+        afxFrostSlow    = 35,
+        afxArcaneMana    = 100,
+        afxTideHeal      = 3,
+        afxDispelReapply = 20000,
+        afxStormReapply  = 8000,
         tempsummon      = true,
         neutral         = true,
         escorts         = true,
@@ -69,8 +107,13 @@ local OBJ = {
         dunBoss         = 2,
         raidBoss        = 3,
         dailyCount      = 3,
-        emblemId        = 49426,
-        zoneGold        = 25,  zoneEmb   = 1,
+        emblemId         = 49426,
+        customItemId     = 0,
+        customItemCount  = 1,
+        customItemChance = 100,
+        customItemMode   = 0, -- 0=Add alongside Emblem, 1=Replace Emblem
+        customItemScope  = 0, -- 0=All Objectives, 1=Bounties Only, 2=Dun/Raid/T3 Only
+        zoneGold         = 25,  zoneEmb   = 1,
         dunGold         = 60,  dunEmb    = 3,
         raidGold        = 120, raidEmb   = 5,
         dailyGold       = 50,  dailyEmb  = 2,
@@ -92,6 +135,8 @@ local OBJ = {
         entry       = 0,
         dist        = 0,
         dir         = "-",
+        bearingDeg  = nil,
+        inCombat    = false,
         hpPct       = 100,
         affixMask   = 0,
         remSec      = 0,
@@ -100,6 +145,29 @@ local OBJ = {
         name        = "",
         title       = "",
         councilTag  = "",
+    },
+    freeBounty = {
+        active     = false,
+        tier       = 1,
+        dist       = 0,
+        dir        = "-",
+        hpPct      = 100,
+        affixMask  = 0,
+        bearingDeg = nil,
+        inCombat   = false,
+        name       = "",
+    },
+    presets = {
+        loaded       = false,
+        loading      = false,
+        expectedCnt  = 0,
+        list         = {},
+        filtered     = {},
+        search       = "",
+        tierFilter   = 0,    -- 0=All, 1=T1, 2=T2, 3=T3
+        kindFilter   = "A",  -- A=All, S=Solo, C=Council, M=Army
+        statusFilter = 0,    -- 0=All, 1=Unkilled, 2=Defeated
+        offset       = 0,
     },
     inst = {
         active    = false,
@@ -184,6 +252,30 @@ local function SendServerCmd(cmd)
     SendChatMessage(cmd, "SAY")
 end
 
+local function BuildAffixPoolTokenString(mask)
+    mask = math.floor(tonumber(mask) or 0)
+    if mask <= 0 then return "none" end
+    if mask >= 255 then return "all" end
+    local toks = {}
+    for _, def in ipairs(BOUNTY_AFFIXES) do
+        if HasBit(mask, def.bit) then
+            table.insert(toks, def.tok)
+        end
+    end
+    if #toks == 0 then return "none" end
+    if #toks == #BOUNTY_AFFIXES then return "all" end
+    return table.concat(toks, ",")
+end
+
+local function ApplyAffixPoolMask(newMask)
+    newMask = math.floor(tonumber(newMask) or 0)
+    if newMask < 0 then newMask = 0 end
+    if newMask > 255 then newMask = 255 end
+    OBJ.cfg.affixPoolMask = newMask
+    SendServerCmd(".gsobj set affixpool " .. BuildAffixPoolTokenString(newMask))
+    if RefreshPanelUI then RefreshPanelUI() end
+end
+
 local function ParseInputNumber(editBox, minVal, maxVal)
     local raw = (editBox and editBox:GetText()) or ""
     raw = string.gsub(raw, "^%s*(.-)%s*$", "%1")
@@ -193,6 +285,17 @@ local function ParseInputNumber(editBox, minVal, maxVal)
     if minVal and num < minVal then num = minVal end
     if maxVal and num > maxVal then num = maxVal end
     return num
+end
+
+local function ParseInputFloat(editBox, minVal, maxVal)
+    local raw = (editBox and editBox:GetText()) or ""
+    raw = string.gsub(raw, ",", ".")
+    raw = string.gsub(raw, "^%s*(.-)%s*$", "%1")
+    local num = tonumber(raw)
+    if not num then return nil end
+    if minVal and num < minVal then num = minVal end
+    if maxVal and num > maxVal then num = maxVal end
+    return math.floor(num * 10 + 0.5) / 10
 end
 
 local function SyncEditBoxText(eb, text)
@@ -239,17 +342,148 @@ end
 -- Forward declarations
 local RefreshPanelUI
 local RefreshTrackerHUD
+local RefreshBountyArrow
 local RefreshBlizzOptionsPanel
 local ShowCompletionToast
 local UpdateMinimapPosition
 local SelectTab
+local UpdateSecureTargetMacro
+local ToggleMainPanel
+local ToggleTrackerHUD
+local OpenQuickMenu
+local RefreshPresetBrowser
+local RequestPresetCatalog
+
+local function NormalizeBestiaryKey(presetId, name)
+    local k = presetId
+    if not k or k == "" then k = name or "" end
+    k = string.lower(tostring(k))
+    k = string.gsub(k, "^%s*(.-)%s*$", "%1")
+    return k
+end
+
+local function EnsureBestiaryDB()
+    if type(GlobalScalingObjectivesUIDB) ~= "table" then return nil end
+    if type(GlobalScalingObjectivesUIDB.bestiary) ~= "table" then
+        GlobalScalingObjectivesUIDB.bestiary = {}
+    end
+    return GlobalScalingObjectivesUIDB.bestiary
+end
+
+local function RecordBestiaryKill(presetId, tier, name)
+    local db = EnsureBestiaryDB()
+    if not db then return end
+    local key = NormalizeBestiaryKey(presetId, name)
+    if key == "" then return end
+    local rec = db[key]
+    if type(rec) ~= "table" then
+        rec = {
+            id    = presetId or "",
+            name  = name or presetId or key,
+            tier  = tonumber(tier) or 1,
+            kills = 0,
+        }
+        db[key] = rec
+    end
+    rec.kills = (tonumber(rec.kills) or 0) + 1
+    if name and name ~= "" then rec.name = name end
+    if presetId and presetId ~= "" then rec.id = presetId end
+    if tier and tonumber(tier) then rec.tier = tonumber(tier) end
+    rec.last = date("%Y-%m-%d")
+end
+
+local function GetPresetBestiaryRecord(presetId, name)
+    local db = EnsureBestiaryDB()
+    if not db then return nil end
+    if presetId and presetId ~= "" then
+        local r = db[NormalizeBestiaryKey(presetId, "")]
+        if r then return r end
+    end
+    if name and name ~= "" then
+        local r = db[NormalizeBestiaryKey("", name)]
+        if r then return r end
+    end
+    return nil
+end
+
+local function GetBestiaryTotals()
+    local db = EnsureBestiaryDB()
+    if not db then return 0, 0 end
+    local uniqueCnt, totalKills = 0, 0
+    for _, rec in pairs(db) do
+        if type(rec) == "table" and (tonumber(rec.kills) or 0) > 0 then
+            uniqueCnt = uniqueCnt + 1
+            totalKills = totalKills + (tonumber(rec.kills) or 0)
+        end
+    end
+    return uniqueCnt, totalKills
+end
+
+local COMPASS_TO_DEG = {
+    N = 0, NW = 45, W = 90, SW = 135, S = 180, SE = 225, E = 270, NE = 315,
+}
+
+-- Smooth Cold-to-Hot color gradient as player approaches the bounty:
+-- >=180yd Cold Blue -> 120yd Cyan -> 75yd Green -> 40yd Yellow -> 20yd Orange -> <=10yd Hot Red
+local DIST_COLOR_STOPS = {
+    { d = 10,  r = 1.00, g = 0.15, b = 0.15 },
+    { d = 20,  r = 1.00, g = 0.48, b = 0.10 },
+    { d = 40,  r = 1.00, g = 0.88, b = 0.15 },
+    { d = 75,  r = 0.25, g = 1.00, b = 0.45 },
+    { d = 120, r = 0.15, g = 0.90, b = 1.00 },
+    { d = 180, r = 0.20, g = 0.52, b = 1.00 },
+}
+
+local function GetDistanceColor(dist)
+    dist = tonumber(dist) or 180
+    if dist <= DIST_COLOR_STOPS[1].d then
+        local s = DIST_COLOR_STOPS[1]
+        return s.r, s.g, s.b
+    end
+    local last = DIST_COLOR_STOPS[#DIST_COLOR_STOPS]
+    if dist >= last.d then
+        return last.r, last.g, last.b
+    end
+    for i = 1, #DIST_COLOR_STOPS - 1 do
+        local a = DIST_COLOR_STOPS[i]
+        local b = DIST_COLOR_STOPS[i + 1]
+        if dist >= a.d and dist <= b.d then
+            local t = (dist - a.d) / (b.d - a.d)
+            return a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t
+        end
+    end
+    return 0.20, 0.52, 1.00
+end
+
+local function RgbToHex(r, g, b)
+    return string.format("|cff%02x%02x%02x",
+        math.floor(math.max(0, math.min(1, r)) * 255 + 0.5),
+        math.floor(math.max(0, math.min(1, g)) * 255 + 0.5),
+        math.floor(math.max(0, math.min(1, b)) * 255 + 0.5))
+end
+
+-- WoW 3.3.5a native 2D UV texture rotation (CCW radians from UP)
+local function SetTextureRotationCCW(tex, theta)
+    local c = math.cos(theta)
+    local s = math.sin(theta)
+    -- Screen corners (xs, ys) -> inverse rotate into texture UV space around (0.5, 0.5)
+    local ulx = 0.5 + (-0.5) * c - (-0.5) * s
+    local uly = 0.5 + (-0.5) * s + (-0.5) * c
+    local llx = 0.5 + (-0.5) * c - ( 0.5) * s
+    local lly = 0.5 + (-0.5) * s + ( 0.5) * c
+    local urx = 0.5 + ( 0.5) * c - (-0.5) * s
+    local ury = 0.5 + ( 0.5) * s + (-0.5) * c
+    local lrx = 0.5 + ( 0.5) * c - ( 0.5) * s
+    local lry = 0.5 + ( 0.5) * s + ( 0.5) * c
+    tex:SetTexCoord(ulx, uly, llx, lly, urx, ury, lrx, lry)
+end
 
 --------------------------------------------------------------------------------
 -- 1. Movable Compact Floating Objectives Tracker HUD
 --------------------------------------------------------------------------------
 
 local trackerHUD = CreateFrame("Frame", "GSO_TrackerHUD", UIParent)
-trackerHUD:SetSize(264, 136)
+trackerHUD:SetSize(268, 138)
 trackerHUD:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", -220, -530)
 trackerHUD:SetFrameStrata("MEDIUM")
 trackerHUD:SetClampedToScreen(true)
@@ -300,21 +534,61 @@ do
     end
 
     UI.hudPanelBtn = CreateFrame("Button", nil, trackerHUD, "UIPanelButtonTemplate")
-    UI.hudPanelBtn:SetSize(72, 18)
+    UI.hudPanelBtn:SetSize(56, 18)
     UI.hudPanelBtn:SetPoint("BOTTOMLEFT", 8, 7)
     UI.hudPanelBtn:SetText("Panel")
 
+    UI.hudTargetBtn = CreateFrame("Button", "GSO_HUDTargetBtn", trackerHUD, "UIPanelButtonTemplate,SecureActionButtonTemplate")
+    UI.hudTargetBtn:SetSize(60, 18)
+    UI.hudTargetBtn:SetPoint("LEFT", UI.hudPanelBtn, "RIGHT", 4, 0)
+    UI.hudTargetBtn:SetText("Target")
+    UI.hudTargetBtn:SetAttribute("type", "macro")
+    UI.hudTargetBtn:SetAttribute("macrotext", "")
+    UI.hudTargetBtn:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        if OBJ.bounty.active and OBJ.bounty.name ~= "" then
+            GameTooltip:AddLine("Click to target: |cffffaa33" .. OBJ.bounty.name .. "|r")
+        else
+            GameTooltip:AddLine("No active bounty to target")
+        end
+        GameTooltip:Show()
+    end)
+    UI.hudTargetBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
     local hudBountyBtn = CreateFrame("Button", nil, trackerHUD, "UIPanelButtonTemplate")
-    hudBountyBtn:SetSize(84, 18)
-    hudBountyBtn:SetPoint("LEFT", UI.hudPanelBtn, "RIGHT", 4, 0)
+    hudBountyBtn:SetSize(64, 18)
+    hudBountyBtn:SetPoint("LEFT", UI.hudTargetBtn, "RIGHT", 4, 0)
     hudBountyBtn:SetText("Bounty")
     hudBountyBtn:SetScript("OnClick", function() SendServerCmd(".gsobj bounty spawn") end)
 
-    local hudRerollBtn = CreateFrame("Button", nil, trackerHUD, "UIPanelButtonTemplate")
-    hudRerollBtn:SetSize(84, 18)
-    hudRerollBtn:SetPoint("LEFT", hudBountyBtn, "RIGHT", 4, 0)
-    hudRerollBtn:SetText("Reroll")
-    hudRerollBtn:SetScript("OnClick", function() SendServerCmd(".gsobj reroll zone") end)
+    UI.hudArrowBtn = CreateFrame("Button", nil, trackerHUD, "UIPanelButtonTemplate")
+    UI.hudArrowBtn:SetSize(60, 18)
+    UI.hudArrowBtn:SetPoint("LEFT", hudBountyBtn, "RIGHT", 4, 0)
+    UI.hudArrowBtn:SetText("Arrow")
+    UI.hudArrowBtn:SetScript("OnClick", function()
+        if GlobalScalingObjectivesUIDB then
+            GlobalScalingObjectivesUIDB.showArrow = not GlobalScalingObjectivesUIDB.showArrow
+        end
+        if RefreshBountyArrow then RefreshBountyArrow() end
+        if RefreshPanelUI then RefreshPanelUI() end
+        if RefreshBlizzOptionsPanel then RefreshBlizzOptionsPanel() end
+    end)
+end
+
+local pendingTargetMacro = nil
+UpdateSecureTargetMacro = function()
+    local macro = ""
+    if OBJ.bounty.active and OBJ.bounty.name and OBJ.bounty.name ~= "" then
+        macro = "/target " .. OBJ.bounty.name
+    end
+    if InCombatLockdown() then
+        pendingTargetMacro = macro
+        return
+    end
+    pendingTargetMacro = nil
+    if UI.hudTargetBtn then
+        UI.hudTargetBtn:SetAttribute("macrotext", macro)
+    end
 end
 
 RefreshTrackerHUD = function()
@@ -398,7 +672,259 @@ RefreshTrackerHUD = function()
     for i = 1, 5 do
         UI.hudLines[i]:SetText(lines[i] or "")
     end
+
+    if UI.hudArrowBtn then
+        local arrowOn = GlobalScalingObjectivesUIDB and GlobalScalingObjectivesUIDB.showArrow
+        UI.hudArrowBtn:SetText(arrowOn and "|cff40ff80Arrow|r" or "|cff999999Arrow|r")
+    end
 end
+
+--------------------------------------------------------------------------------
+-- 1b. Movable 3D-Style Bounty Direction Arrow (Cold-to-Hot + Auto-Hide in Combat)
+--------------------------------------------------------------------------------
+
+local bountyArrow = CreateFrame("Frame", "GSO_BountyArrow", UIParent)
+bountyArrow:SetSize(196, 110)
+bountyArrow:SetPoint("TOP", UIParent, "TOP", 0, -96)
+bountyArrow:SetFrameStrata("MEDIUM")
+bountyArrow:SetClampedToScreen(true)
+bountyArrow:EnableMouse(true)
+bountyArrow:SetMovable(true)
+bountyArrow:RegisterForDrag("LeftButton")
+bountyArrow:Hide()
+
+bountyArrow:SetScript("OnDragStart", function(self)
+    if IsShiftKeyDown() or IsControlKeyDown() then return end
+    if GlobalScalingObjectivesUIDB and GlobalScalingObjectivesUIDB.lockArrow then return end
+    self._dragging = true
+    self:StartMoving()
+end)
+
+bountyArrow:SetScript("OnDragStop", function(self)
+    if not self._dragging then return end
+    self._dragging = false
+    self:StopMovingOrSizing()
+    local pt, _, relPt, x, y = self:GetPoint()
+    if GlobalScalingObjectivesUIDB then
+        GlobalScalingObjectivesUIDB.arrowPoint = { pt, "UIParent", relPt, math.floor(x + 0.5), math.floor(y + 0.5) }
+    end
+end)
+
+bountyArrow:SetScript("OnMouseUp", function(self, button)
+    if self._dragging then
+        self._dragging = false
+        self:StopMovingOrSizing()
+        return
+    end
+
+    if button == "LeftButton" and IsShiftKeyDown() then
+        if ToggleMainPanel then ToggleMainPanel() end
+    elseif button == "RightButton" and IsShiftKeyDown() then
+        if ToggleTrackerHUD then ToggleTrackerHUD() end
+    elseif (button == "RightButton" and IsControlKeyDown()) or button == "MiddleButton" then
+        if OpenQuickMenu then OpenQuickMenu(self) end
+    elseif button == "RightButton" then
+        OBJ.demoMode = false
+        if GlobalScalingObjectivesUIDB then GlobalScalingObjectivesUIDB.showArrow = false end
+        self:Hide()
+        PrintMsg("Direction Arrow hidden (re-enable via /gsobj arrow or Options).")
+        if RefreshTrackerHUD then RefreshTrackerHUD() end
+        if RefreshPanelUI then RefreshPanelUI() end
+        if RefreshBlizzOptionsPanel then RefreshBlizzOptionsPanel() end
+    end
+end)
+
+bountyArrow:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    GameTooltip:AddLine("|cff33ccffWanted Bounty Direction Arrow|r")
+    if OBJ.bounty.active then
+        local td = TIER_LABELS[OBJ.bounty.tier] or TIER_LABELS[1]
+        GameTooltip:AddLine(string.format("%s[%s]|r %s (%d yd %s)", td.color, td.short, OBJ.bounty.name, OBJ.bounty.dist, OBJ.bounty.dir), 1, 1, 1)
+        if OBJ.bounty.affixMask and OBJ.bounty.affixMask > 0 then
+            GameTooltip:AddLine("Traits: " .. FormatBountyAffixes(OBJ.bounty.affixMask), 0.9, 0.9, 0.9)
+        end
+    elseif OBJ.freeBounty.active and GlobalScalingObjectivesUIDB and GlobalScalingObjectivesUIDB.trackFreeBounties then
+        local fb = OBJ.freeBounty
+        local td = TIER_LABELS[fb.tier] or TIER_LABELS[1]
+        GameTooltip:AddLine(string.format("|cff33ddcc[Nearby]|r %s[%s]|r %s (%d yd %s)", td.color, td.short, fb.name, fb.dist, fb.dir), 1, 1, 1)
+        if fb.affixMask and fb.affixMask > 0 then
+            GameTooltip:AddLine("Traits: " .. FormatBountyAffixes(fb.affixMask), 0.9, 0.9, 0.9)
+        end
+    elseif OBJ.demoMode then
+        GameTooltip:AddLine("Preview Mode (spinning cold-to-hot gradient)", 1, 0.85, 0.2)
+    end
+    GameTooltip:AddLine(" ")
+    if GlobalScalingObjectivesUIDB and GlobalScalingObjectivesUIDB.lockArrow then
+        GameTooltip:AddLine("|cff999999Position locked (unlock in Options)|r")
+    else
+        GameTooltip:AddLine("|cff00ff00Left-Drag:|r Move arrow anywhere")
+    end
+    GameTooltip:AddLine("|cff00ff00Shift + Left-Click:|r Open / Close Main Panel")
+    GameTooltip:AddLine("|cff00ff00Shift + Right-Click:|r Show / Hide Tracker HUD")
+    GameTooltip:AddLine("|cff00ff00Ctrl + Right / Middle:|r Quick Spawn Menu")
+    GameTooltip:AddLine("|cff00ff00Right-Click:|r Hide arrow")
+    GameTooltip:Show()
+end)
+bountyArrow:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+do
+    -- Subtle dark circular compass backdrop so the tinted arrow pops over any terrain
+    UI.arrowBg = bountyArrow:CreateTexture(nil, "BACKGROUND")
+    UI.arrowBg:SetSize(56, 56)
+    UI.arrowBg:SetPoint("TOP", bountyArrow, "TOP", 0, -4)
+    UI.arrowBg:SetTexture("Interface\\Minimap\\UI-Minimap-Background")
+    UI.arrowBg:SetVertexColor(0.04, 0.06, 0.10, 0.58)
+
+    UI.arrowGlow = bountyArrow:CreateTexture(nil, "BORDER")
+    UI.arrowGlow:SetSize(74, 74)
+    UI.arrowGlow:SetPoint("CENTER", UI.arrowBg, "CENTER", 0, 0)
+    UI.arrowGlow:SetTexture("Interface\\Cooldown\\star4")
+    UI.arrowGlow:SetBlendMode("ADD")
+    UI.arrowGlow:SetAlpha(0.42)
+
+    UI.arrowTex = bountyArrow:CreateTexture(nil, "OVERLAY")
+    UI.arrowTex:SetSize(60, 60)
+    UI.arrowTex:SetPoint("CENTER", UI.arrowBg, "CENTER", 0, 0)
+    -- Load WoW 3.3.5a native 2D rotating arrow (.blp), desaturated so SetVertexColor gives pure cold->hot tint
+    local okTex = UI.arrowTex:SetTexture("Interface\\Minimap\\ROTATING-MINIMAPARROW")
+    if not okTex then
+        okTex = UI.arrowTex:SetTexture("Interface\\Minimap\\MinimapArrow")
+    end
+    if not okTex then
+        UI.arrowTex:SetTexture("Interface\\Minimap\\MiniMap-QuestArrow")
+    end
+    pcall(UI.arrowTex.SetDesaturated, UI.arrowTex, true)
+
+    UI.arrowTitle = bountyArrow:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    UI.arrowTitle:SetPoint("TOP", UI.arrowBg, "BOTTOM", 0, -3)
+    UI.arrowTitle:SetFont(STANDARD_TEXT_FONT, 12, "OUTLINE")
+    UI.arrowTitle:SetWidth(200)
+    UI.arrowTitle:SetJustifyH("CENTER")
+
+    UI.arrowDist = bountyArrow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    UI.arrowDist:SetPoint("TOP", UI.arrowTitle, "BOTTOM", 0, -1)
+    UI.arrowDist:SetFont(STANDARD_TEXT_FONT, 11, "OUTLINE")
+    UI.arrowDist:SetWidth(200)
+    UI.arrowDist:SetJustifyH("CENTER")
+
+    UI.arrowAffix = bountyArrow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    UI.arrowAffix:SetPoint("TOP", UI.arrowDist, "BOTTOM", 0, -1)
+    UI.arrowAffix:SetFont(STANDARD_TEXT_FONT, 10, "OUTLINE")
+    UI.arrowAffix:SetWidth(210)
+    UI.arrowAffix:SetJustifyH("CENTER")
+end
+
+local function GetActiveArrowTarget()
+    if OBJ.bounty.active then
+        return OBJ.bounty, false
+    end
+    local db = GlobalScalingObjectivesUIDB
+    if OBJ.freeBounty.active and ((not db) or (db.trackFreeBounties ~= false)) then
+        return OBJ.freeBounty, true
+    end
+    return nil, false
+end
+
+RefreshBountyArrow = function()
+    local db = GlobalScalingObjectivesUIDB
+    local enabled = (db and db.showArrow) or false
+    local hideInCombat = (not db) or (db.hideArrowInCombat ~= false)
+    local tgt, isFree = GetActiveArrowTarget()
+
+    if not enabled and not OBJ.demoMode then
+        bountyArrow:Hide()
+        return
+    end
+
+    if not OBJ.cfg.enable and not OBJ.demoMode then
+        bountyArrow:Hide()
+        return
+    end
+
+    if tgt then
+        if hideInCombat and (UnitAffectingCombat("player") or tgt.inCombat) then
+            bountyArrow:Hide()
+            return
+        end
+
+        local td = TIER_LABELS[tgt.tier] or TIER_LABELS[1]
+        local r, g, bl = GetDistanceColor(tgt.dist)
+        local hex = RgbToHex(r, g, bl)
+        local prefixTag = isFree and ("|cff33ddcc[Nearby " .. td.short .. "]|r") or (td.color .. "[" .. td.short .. "]|r")
+        local timerPart = ""
+        if not isFree then
+            local timerStr = FormatCountdown(tgt.remSec, tgt.combatGrace)
+            if timerStr ~= "" then timerPart = "  |cff888888•|r  " .. timerStr end
+        elseif tgt.hpPct and tgt.hpPct < 100 then
+            timerPart = string.format("  |cff888888•|r  |cffffcc66%d%% HP|r", tgt.hpPct)
+        end
+
+        UI.arrowTitle:SetText(string.format("%s |cffffffff%s|r", prefixTag, tgt.name))
+        UI.arrowDist:SetText(string.format("%s%d yd %s|r%s", hex, tgt.dist, tgt.dir, timerPart))
+        if tgt.affixMask and tgt.affixMask > 0 then
+            UI.arrowAffix:SetText(FormatBountyAffixes(tgt.affixMask))
+        else
+            UI.arrowAffix:SetText("")
+        end
+
+        UI.arrowTex:SetVertexColor(r, g, bl, 1.0)
+        UI.arrowGlow:SetVertexColor(r, g, bl, 0.45)
+        bountyArrow:Show()
+    elseif OBJ.demoMode then
+        if hideInCombat and UnitAffectingCombat("player") then
+            bountyArrow:Hide()
+            return
+        end
+        UI.arrowTitle:SetText("|cffff4444[T3]|r |cffffffffKhepri-Ra|r |cffffd700(Demo)|r")
+        UI.arrowAffix:SetText("|cffff6622Flamebound|r, |cffffd700Thornguard|r")
+        bountyArrow:Show()
+    else
+        bountyArrow:Hide()
+    end
+end
+
+bountyArrow:SetScript("OnUpdate", function(self, elapsed)
+    local tgt = GetActiveArrowTarget()
+    local now = GetTime()
+
+    if tgt then
+        local hideInCombat = (not GlobalScalingObjectivesUIDB) or (GlobalScalingObjectivesUIDB.hideArrowInCombat ~= false)
+        if hideInCombat and (UnitAffectingCombat("player") or tgt.inCombat) then
+            self:Hide()
+            return
+        end
+
+        local deg = tgt.bearingDeg
+        if deg == nil then
+            deg = COMPASS_TO_DEG[tgt.dir] or 0
+        end
+        local targetRad = math.rad(deg)
+        local facing = (GetPlayerFacing and GetPlayerFacing()) or 0
+        local relAngle = targetRad - facing
+        SetTextureRotationCCW(UI.arrowTex, relAngle)
+
+        local r, g, bl = GetDistanceColor(tgt.dist)
+        if tgt.dist <= 15 then
+            local pulse = 0.78 + 0.22 * math.sin(now * 7.5)
+            UI.arrowTex:SetVertexColor(r, g, bl, pulse)
+            UI.arrowGlow:SetVertexColor(r, g, bl, 0.30 + 0.40 * math.abs(math.sin(now * 7.5)))
+        else
+            UI.arrowTex:SetVertexColor(r, g, bl, 1.0)
+            UI.arrowGlow:SetVertexColor(r, g, bl, 0.38)
+        end
+    elseif OBJ.demoMode then
+        local cycle = (now * 0.45) % 1.0
+        local demoDist = math.floor(190 - cycle * 182)
+        local r, g, bl = GetDistanceColor(demoDist)
+        local hex = RgbToHex(r, g, bl)
+        SetTextureRotationCCW(UI.arrowTex, now * 1.4)
+        UI.arrowTex:SetVertexColor(r, g, bl, 1.0)
+        UI.arrowGlow:SetVertexColor(r, g, bl, 0.42)
+        UI.arrowDist:SetText(string.format("%s%d yd NE|r  |cff888888•|r  |cffcccccc14:25|r", hex, demoDist))
+    else
+        self:Hide()
+    end
+end)
 
 --------------------------------------------------------------------------------
 -- 2. Objective Completion Celebration Toast
@@ -430,12 +956,16 @@ end
 compToast.hideAt = 0
 compToast:SetScript("OnClick", function(self) self:Hide() end)
 
-ShowCompletionToast = function(kind, title, gold, emblems, xp, streak)
+ShowCompletionToast = function(kind, title, gold, emblems, xp, streak, customQty, customName)
     if not GlobalScalingObjectivesUIDB or not GlobalScalingObjectivesUIDB.showToasts then return end
     UI.toastTitle:SetText("|cff33ccff" .. tostring(kind) .. " Complete!|r")
     local rew = {}
     if gold and gold > 0 then table.insert(rew, "|cffffd700+" .. tostring(gold) .. "g|r") end
-    if emblems and emblems > 0 then table.insert(rew, "|cff66ccff+" .. tostring(emblems) .. " Emblem(s)|r") end
+    if emblems and emblems > 0 then table.insert(rew, "|cff66ccff+" .. tostring(emblems) .. " " .. GetCurrencyNameById(OBJ.cfg.emblemId) .. "|r") end
+    if customQty and customQty > 0 then
+        local cLbl = (customName and customName ~= "") and customName or ("Item #" .. tostring(OBJ.cfg.customItemId or 0))
+        table.insert(rew, "|cffa335ee+" .. tostring(customQty) .. " " .. cLbl .. "|r")
+    end
     if xp and xp > 0 then table.insert(rew, "|cffcc88ff+" .. tostring(xp) .. " XP|r") end
     if streak and streak > 0 then table.insert(rew, "|cff40ff80Streak x" .. tostring(streak) .. "|r") end
     UI.toastBody:SetText(tostring(title) .. "  (" .. table.concat(rew, " ") .. ")")
@@ -447,11 +977,11 @@ ShowCompletionToast = function(kind, title, gold, emblems, xp, streak)
 end
 
 --------------------------------------------------------------------------------
--- 3. Main Control Panel (Active | Config | Rewards | Stats | Options)
+-- 3. Main Control Panel (Active | Config | Affixes | Rewards | Stats | Options)
 --------------------------------------------------------------------------------
 
 local panel = CreateFrame("Frame", "GSO_MainPanel", UIParent)
-panel:SetSize(432, 488)
+panel:SetSize(476, 536)
 panel:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
 panel:SetFrameStrata("DIALOG")
 panel:SetClampedToScreen(true)
@@ -490,7 +1020,7 @@ local tabButtons  = {}
 
 SelectTab = function(idx)
     activeTab = idx
-    for i = 1, 5 do
+    for i = 1, 7 do
         if tabContents[i] then
             if i == idx then tabContents[i]:Show() else tabContents[i]:Hide() end
         end
@@ -498,15 +1028,18 @@ SelectTab = function(idx)
             if i == idx then tabButtons[i]:Disable() else tabButtons[i]:Enable() end
         end
     end
+    if idx == 2 and not OBJ.presets.loaded and not OBJ.presets.loading and OBJ.synced then
+        RequestPresetCatalog()
+    end
     if RefreshPanelUI then RefreshPanelUI() end
 end
 
 do
-    local tabNames = { "Active", "Config", "Rewards", "Stats", "Options" }
-    for i = 1, 5 do
+    local tabNames = { "Active", "Presets", "Config", "Affixes", "Rewards", "Stats", "Options" }
+    for i = 1, 7 do
         local tb = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
-        tb:SetSize(78, 22)
-        tb:SetPoint("TOPLEFT", 14 + (i - 1) * 81, -36)
+        tb:SetSize(63, 22)
+        tb:SetPoint("TOPLEFT", 9 + (i - 1) * 66, -36)
         tb:SetText(tabNames[i])
         tb:SetScript("OnClick", function() SelectTab(i) end)
         tabButtons[i] = tb
@@ -519,9 +1052,26 @@ do
     end
 end
 
-UI.hudPanelBtn:SetScript("OnClick", function()
-    if panel:IsShown() then panel:Hide() else RefreshPanelUI(); SelectTab(activeTab); panel:Show() end
-end)
+ToggleMainPanel = function()
+    if panel:IsShown() then
+        panel:Hide()
+    else
+        RefreshPanelUI()
+        SelectTab(activeTab)
+        panel:Show()
+    end
+end
+
+ToggleTrackerHUD = function()
+    if GlobalScalingObjectivesUIDB then
+        GlobalScalingObjectivesUIDB.showHUD = not GlobalScalingObjectivesUIDB.showHUD
+    end
+    RefreshTrackerHUD()
+    if panel:IsShown() then RefreshPanelUI() end
+    if UI.blizzPanel and UI.blizzPanel:IsShown() and RefreshBlizzOptionsPanel then RefreshBlizzOptionsPanel() end
+end
+
+UI.hudPanelBtn:SetScript("OnClick", ToggleMainPanel)
 
 --- TAB 1: Active Objectives & Tier Bounty Spawner ---
 do
@@ -629,22 +1179,440 @@ do
     bModToggle:SetText("Module ON/OFF")
     bModToggle:SetScript("OnClick", function() SendServerCmd(".gsobj toggle") end)
 
+    -- Direct .ini Preset Spawner by ID or Name
+    local preLbl = tab1:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    preLbl:SetPoint("TOPLEFT", 4, -342)
+    preLbl:SetText("Spawn Preset (ID/Name):")
+
+    local function SubmitPresetSpawn()
+        local raw = (UI.presetSpawnBox and UI.presetSpawnBox:GetText()) or ""
+        raw = string.gsub(raw, "^%s*(.-)%s*$", "%1")
+        if raw ~= "" then
+            SendServerCmd(".gsobj bounty " .. raw)
+        end
+    end
+
+    UI.presetSpawnBox = CreateFrame("EditBox", "GSO_PresetSpawnBox", tab1, "InputBoxTemplate")
+    UI.presetSpawnBox:SetSize(166, 20)
+    UI.presetSpawnBox:SetPoint("TOPLEFT", 148, -338)
+    UI.presetSpawnBox:SetAutoFocus(false)
+    UI.presetSpawnBox:SetMaxLetters(48)
+    UI.presetSpawnBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    UI.presetSpawnBox:SetScript("OnEnterPressed", function(self) self:ClearFocus(); SubmitPresetSpawn() end)
+
+    local bSpawnPreset = CreateFrame("Button", nil, tab1, "UIPanelButtonTemplate")
+    bSpawnPreset:SetSize(88, 21)
+    bSpawnPreset:SetPoint("LEFT", UI.presetSpawnBox, "RIGHT", 6, 0)
+    bSpawnPreset:SetText("|cff40ff80Spawn|r")
+    bSpawnPreset:SetScript("OnClick", SubmitPresetSpawn)
+
+    local bToggleArrow1 = CreateFrame("Button", nil, tab1, "UIPanelButtonTemplate")
+    bToggleArrow1:SetSize(130, 22)
+    bToggleArrow1:SetPoint("TOPLEFT", 4, -368)
+    bToggleArrow1:SetText("Direction Arrow")
+    bToggleArrow1:SetScript("OnClick", function()
+        if GlobalScalingObjectivesUIDB then
+            GlobalScalingObjectivesUIDB.showArrow = not GlobalScalingObjectivesUIDB.showArrow
+        end
+        RefreshBountyArrow()
+        RefreshTrackerHUD()
+        RefreshPanelUI()
+    end)
+    UI.actArrowBtn = bToggleArrow1
+
     local bChatStatus = CreateFrame("Button", nil, tab1, "UIPanelButtonTemplate")
-    bChatStatus:SetSize(198, 22)
-    bChatStatus:SetPoint("TOPLEFT", 4, -338)
-    bChatStatus:SetText("Print .gsobj status")
+    bChatStatus:SetSize(130, 22)
+    bChatStatus:SetPoint("LEFT", bToggleArrow1, "RIGHT", 5, 0)
+    bChatStatus:SetText("Print status")
     bChatStatus:SetScript("OnClick", function() SendServerCmd(".gsobj status") end)
 
     local bReloadCfg = CreateFrame("Button", nil, tab1, "UIPanelButtonTemplate")
-    bReloadCfg:SetSize(198, 22)
-    bReloadCfg:SetPoint("LEFT", bChatStatus, "RIGHT", 6, 0)
+    bReloadCfg:SetSize(130, 22)
+    bReloadCfg:SetPoint("LEFT", bChatStatus, "RIGHT", 5, 0)
     bReloadCfg:SetText(".reload config")
     bReloadCfg:SetScript("OnClick", function() SendServerCmd(".reload config") end)
 end
 
---- TAB 2 & TAB 3: Live RAM Config & Rewards ---
+
+--- TAB 2: Interactive .ini Preset Browser & Bestiary ---
 do
-    local tab2 = tabContents[2]
+    local tabP = tabContents[2]
+    local ROWS_PER_PAGE = 11
+
+    local pHdr = tabP:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    pHdr:SetPoint("TOPLEFT", 4, -2)
+    pHdr:SetText("Bounty Preset Browser & Bestiary (1-Click Spawn)")
+
+    local pSyncBtn = CreateFrame("Button", nil, tabP, "UIPanelButtonTemplate")
+    pSyncBtn:SetSize(82, 19)
+    pSyncBtn:SetPoint("TOPRIGHT", -4, 0)
+    pSyncBtn:SetText("Sync List")
+    pSyncBtn:SetScript("OnClick", function() RequestPresetCatalog(true) end)
+
+    local pSumBox = CreateFrame("Frame", nil, tabP)
+    pSumBox:SetPoint("TOPLEFT", 2, -22)
+    pSumBox:SetPoint("TOPRIGHT", -2, -22)
+    pSumBox:SetHeight(24)
+    ApplyBackdrop(pSumBox, 0.72, 0.25, 0.70, 0.90)
+
+    UI.presetSummaryLine = pSumBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    UI.presetSummaryLine:SetPoint("LEFT", 8, 0)
+    UI.presetSummaryLine:SetPoint("RIGHT", -8, 0)
+    UI.presetSummaryLine:SetJustifyH("LEFT")
+    UI.presetSummaryLine:SetText("Click 'Sync List' to load presets from server.")
+
+    -- Search bar
+    local sLbl = tabP:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    sLbl:SetPoint("TOPLEFT", 4, -55)
+    sLbl:SetText("Search:")
+
+    UI.presetSearchBox = CreateFrame("EditBox", "GSO_PresetSearchBox", tabP, "InputBoxTemplate")
+    UI.presetSearchBox:SetSize(198, 20)
+    UI.presetSearchBox:SetPoint("TOPLEFT", 58, -51)
+    UI.presetSearchBox:SetAutoFocus(false)
+    UI.presetSearchBox:SetMaxLetters(40)
+    UI.presetSearchBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    UI.presetSearchBox:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+    UI.presetSearchBox:SetScript("OnTextChanged", function(self)
+        local txt = string.lower(string.gsub(self:GetText() or "", "^%s*(.-)%s*$", "%1"))
+        if OBJ.presets.search ~= txt then
+            OBJ.presets.search = txt
+            OBJ.presets.offset = 0
+            RefreshPresetBrowser()
+        end
+    end)
+
+    local bClrSearch = CreateFrame("Button", nil, tabP, "UIPanelButtonTemplate")
+    bClrSearch:SetSize(24, 20)
+    bClrSearch:SetPoint("LEFT", UI.presetSearchBox, "RIGHT", 4, 0)
+    bClrSearch:SetText("X")
+    bClrSearch:SetScript("OnClick", function()
+        UI.presetSearchBox:SetText("")
+        UI.presetSearchBox:ClearFocus()
+        OBJ.presets.search = ""
+        OBJ.presets.offset = 0
+        RefreshPresetBrowser()
+    end)
+
+    -- Tier filter buttons (All / T1 / T2 / T3) on same row right side
+    UI.pTierBtns = {}
+    local tDefs = {
+        { v = 0, lbl = "All", w = 36 },
+        { v = 1, lbl = "T1",  w = 34 },
+        { v = 2, lbl = "T2",  w = 34 },
+        { v = 3, lbl = "T3",  w = 34 },
+    }
+    local txOff = 294
+    for _, td in ipairs(tDefs) do
+        local b = CreateFrame("Button", nil, tabP, "UIPanelButtonTemplate")
+        b:SetSize(td.w, 20)
+        b:SetPoint("TOPLEFT", txOff, -51)
+        b:SetText(td.lbl)
+        b:SetScript("OnClick", function()
+            OBJ.presets.tierFilter = td.v
+            OBJ.presets.offset = 0
+            RefreshPresetBrowser()
+        end)
+        UI.pTierBtns[td.v] = b
+        txOff = txOff + td.w + 3
+    end
+
+    -- Filter Row 2: Type (All / Solo / Council / Army) + Bestiary Status (All / Unkilled / Defeated)
+    UI.pKindBtns = {}
+    local kDefs = {
+        { v = "A", lbl = "All Types", w = 68 },
+        { v = "S", lbl = "Solo",      w = 46 },
+        { v = "C", lbl = "Council",   w = 58 },
+        { v = "M", lbl = "Army",      w = 48 },
+    }
+    local kxOff = 4
+    for _, kd in ipairs(kDefs) do
+        local b = CreateFrame("Button", nil, tabP, "UIPanelButtonTemplate")
+        b:SetSize(kd.w, 20)
+        b:SetPoint("TOPLEFT", kxOff, -76)
+        b:SetText(kd.lbl)
+        b:SetScript("OnClick", function()
+            OBJ.presets.kindFilter = kd.v
+            OBJ.presets.offset = 0
+            RefreshPresetBrowser()
+        end)
+        UI.pKindBtns[kd.v] = b
+        kxOff = kxOff + kd.w + 3
+    end
+
+    UI.pStatBtns = {}
+    local stDefs = {
+        { v = 0, lbl = "All",      w = 40 },
+        { v = 1, lbl = "Unkilled", w = 64 },
+        { v = 2, lbl = "Defeated", w = 68 },
+    }
+    local sxOff = 264
+    for _, sd in ipairs(stDefs) do
+        local b = CreateFrame("Button", nil, tabP, "UIPanelButtonTemplate")
+        b:SetSize(sd.w, 20)
+        b:SetPoint("TOPLEFT", sxOff, -76)
+        b:SetText(sd.lbl)
+        b:SetScript("OnClick", function()
+            OBJ.presets.statusFilter = sd.v
+            OBJ.presets.offset = 0
+            RefreshPresetBrowser()
+        end)
+        UI.pStatBtns[sd.v] = b
+        sxOff = sxOff + sd.w + 3
+    end
+
+    -- Scrollable List Container
+    local listFrame = CreateFrame("Frame", nil, tabP)
+    listFrame:SetPoint("TOPLEFT", 2, -101)
+    listFrame:SetPoint("TOPRIGHT", -2, -101)
+    listFrame:SetHeight(296)
+    listFrame:EnableMouseWheel(true)
+    ApplyBackdrop(listFrame, 0.78, 0.20, 0.55, 0.80)
+
+    listFrame:SetScript("OnMouseWheel", function(self, delta)
+        local maxOff = math.max(0, #OBJ.presets.filtered - ROWS_PER_PAGE)
+        local nxt = OBJ.presets.offset - delta * 3
+        if nxt < 0 then nxt = 0 end
+        if nxt > maxOff then nxt = maxOff end
+        if nxt ~= OBJ.presets.offset then
+            OBJ.presets.offset = nxt
+            RefreshPresetBrowser()
+        end
+    end)
+
+    UI.presetRows = {}
+    for i = 1, ROWS_PER_PAGE do
+        local row = CreateFrame("Frame", nil, listFrame)
+        row:SetPoint("TOPLEFT", 6, -6 - (i - 1) * 26)
+        row:SetPoint("TOPRIGHT", -6, -6 - (i - 1) * 26)
+        row:SetHeight(24)
+        row:EnableMouse(true)
+
+        local bg = row:CreateTexture(nil, "BACKGROUND")
+        bg:SetAllPoints()
+        if (i % 2) == 0 then
+            bg:SetTexture(0.10, 0.14, 0.20, 0.38)
+        else
+            bg:SetTexture(0.06, 0.09, 0.14, 0.25)
+        end
+
+        local hl = row:CreateTexture(nil, "HIGHLIGHT")
+        hl:SetAllPoints()
+        hl:SetTexture(0.20, 0.55, 0.85, 0.22)
+
+        local lbl = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        lbl:SetPoint("LEFT", 4, 0)
+        lbl:SetWidth(292)
+        lbl:SetJustifyH("LEFT")
+
+        local badge = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        badge:SetPoint("LEFT", lbl, "RIGHT", 4, 0)
+        badge:SetWidth(58)
+        badge:SetJustifyH("RIGHT")
+
+        local spBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+        spBtn:SetSize(64, 20)
+        spBtn:SetPoint("RIGHT", -2, 0)
+        spBtn:SetText("Spawn")
+        spBtn:SetScript("OnClick", function()
+            if row._item and row._item.id then
+                SendServerCmd(".gsobj bounty " .. row._item.id)
+            end
+        end)
+
+        row:SetScript("OnEnter", function(self)
+            local it = self._item
+            if not it then return end
+            local td = TIER_LABELS[it.tier] or TIER_LABELS[1]
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:AddLine(string.format("%s[%s %s]|r |cffffffff%s|r", td.color, td.short, td.name, it.name))
+            GameTooltip:AddLine("Preset ID: |cff66eeff" .. it.id .. "|r", 0.85, 0.85, 0.85)
+            local kindDesc = "Solo Encounter"
+            if it.kind == "C" then
+                kindDesc = string.format("Multi-Boss Council (%d bosses)", it.count or 2)
+            elseif it.kind == "A" then
+                kindDesc = string.format("Army Battle (%d escorts)", it.count or 10)
+            elseif (it.count or 0) > 0 then
+                kindDesc = string.format("Solo Boss + %d escort(s)", it.count)
+            end
+            GameTooltip:AddLine("Type: " .. kindDesc, 0.9, 0.9, 0.9)
+            local rec = GetPresetBestiaryRecord(it.id, it.name)
+            if rec and (rec.kills or 0) > 0 then
+                GameTooltip:AddLine(string.format("Bestiary: |cff40ff80Defeated %d time(s)|r (Last: %s)", rec.kills, rec.last or "?"))
+            else
+                GameTooltip:AddLine("Bestiary: |cffffaa33Not yet defeated|r")
+            end
+            GameTooltip:AddLine("Click Spawn to summon this encounter nearby.", 0.6, 0.9, 0.6)
+            GameTooltip:Show()
+        end)
+        row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+        row.lbl = lbl
+        row.badge = badge
+        row.spBtn = spBtn
+        UI.presetRows[i] = row
+    end
+
+    -- Footer navigation + quick actions
+    local bPrev = CreateFrame("Button", nil, tabP, "UIPanelButtonTemplate")
+    bPrev:SetSize(60, 22)
+    bPrev:SetPoint("TOPLEFT", 4, -404)
+    bPrev:SetText("< Prev")
+    bPrev:SetScript("OnClick", function()
+        OBJ.presets.offset = math.max(0, OBJ.presets.offset - ROWS_PER_PAGE)
+        RefreshPresetBrowser()
+    end)
+
+    UI.presetPageLbl = tabP:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    UI.presetPageLbl:SetPoint("LEFT", bPrev, "RIGHT", 4, 0)
+    UI.presetPageLbl:SetWidth(104)
+    UI.presetPageLbl:SetJustifyH("CENTER")
+
+    local bNext = CreateFrame("Button", nil, tabP, "UIPanelButtonTemplate")
+    bNext:SetSize(60, 22)
+    bNext:SetPoint("LEFT", UI.presetPageLbl, "RIGHT", 4, 0)
+    bNext:SetText("Next >")
+    bNext:SetScript("OnClick", function()
+        local maxOff = math.max(0, #OBJ.presets.filtered - ROWS_PER_PAGE)
+        OBJ.presets.offset = math.min(maxOff, OBJ.presets.offset + ROWS_PER_PAGE)
+        RefreshPresetBrowser()
+    end)
+
+    local bClearAct = CreateFrame("Button", nil, tabP, "UIPanelButtonTemplate")
+    bClearAct:SetSize(84, 22)
+    bClearAct:SetPoint("TOPRIGHT", -4, -404)
+    bClearAct:SetText("Clear Boss")
+    bClearAct:SetScript("OnClick", function() SendServerCmd(".gsobj bounty clear") end)
+
+    local bRndMatch = CreateFrame("Button", nil, tabP, "UIPanelButtonTemplate")
+    bRndMatch:SetSize(84, 22)
+    bRndMatch:SetPoint("RIGHT", bClearAct, "LEFT", -4, 0)
+    bRndMatch:SetText("Rnd Match")
+    bRndMatch:SetScript("OnClick", function()
+        local f = OBJ.presets.filtered
+        if #f > 0 then
+            local pick = f[math.random(1, #f)]
+            SendServerCmd(".gsobj bounty " .. pick.id)
+        else
+            SendServerCmd(".gsobj bounty spawn")
+        end
+    end)
+
+    RequestPresetCatalog = function(force)
+        if OBJ.presets.loading and not force then return end
+        OBJ.presets.loading = true
+        OBJ.presets.list = {}
+        OBJ.presets.filtered = {}
+        OBJ.presets.offset = 0
+        if UI.presetSummaryLine then
+            UI.presetSummaryLine:SetText("|cffffaa00Syncing preset catalog from server...|r")
+        end
+        SendServerCmd(".gsobj bounty presets")
+    end
+
+    RefreshPresetBrowser = function()
+        local pr = OBJ.presets
+        local totalLoaded = #pr.list
+        local uniqueDef, totalKills = GetBestiaryTotals()
+        local totalCatalog = math.max(totalLoaded, (OBJ.cfg.pT1Count or 0) + (OBJ.cfg.pT2Count or 0) + (OBJ.cfg.pT3Count or 0))
+        local pct = (totalCatalog > 0) and (uniqueDef * 100.0 / totalCatalog) or 0
+
+        if UI.presetSummaryLine then
+            if pr.loading then
+                UI.presetSummaryLine:SetText(string.format("|cffffaa00Loading presets... (%d / %d)|r", totalLoaded, pr.expectedCnt or 0))
+            elseif totalLoaded == 0 then
+                UI.presetSummaryLine:SetText("|cffaaaaaaNo presets synced yet — click 'Sync List' to load all " .. tostring(totalCatalog) .. " presets.|r")
+            else
+                UI.presetSummaryLine:SetText(string.format("Catalog: |cff66eeff%d|r  |  Bestiary: |cff40ff80%d/%d|r (%.1f%%)  |  Kills: |cffffd700%d|r",
+                    totalLoaded, uniqueDef, totalCatalog, pct, totalKills))
+            end
+        end
+
+        -- Highlight active filter buttons
+        for v, btn in pairs(UI.pTierBtns) do
+            if pr.tierFilter == v then btn:Disable() else btn:Enable() end
+        end
+        for v, btn in pairs(UI.pKindBtns) do
+            if pr.kindFilter == v then btn:Disable() else btn:Enable() end
+        end
+        for v, btn in pairs(UI.pStatBtns) do
+            if pr.statusFilter == v then btn:Disable() else btn:Enable() end
+        end
+
+        -- Rebuild filtered list
+        local filtered = {}
+        local q = pr.search or ""
+        for _, it in ipairs(pr.list) do
+            local ok = true
+            if pr.tierFilter > 0 and it.tier ~= pr.tierFilter then ok = false end
+            if ok and pr.kindFilter == "S" and it.kind ~= "S" then ok = false end
+            if ok and pr.kindFilter == "C" and it.kind ~= "C" then ok = false end
+            if ok and pr.kindFilter == "M" and it.kind ~= "A" then ok = false end
+            if ok and pr.statusFilter > 0 then
+                local rec = GetPresetBestiaryRecord(it.id, it.name)
+                local defeated = (rec ~= nil) and ((rec.kills or 0) > 0)
+                if pr.statusFilter == 1 and defeated then ok = false end
+                if pr.statusFilter == 2 and not defeated then ok = false end
+            end
+            if ok and q ~= "" then
+                if not string.find(it.searchKey, q, 1, true) then ok = false end
+            end
+            if ok then
+                table.insert(filtered, it)
+            end
+        end
+        pr.filtered = filtered
+
+        local maxOff = math.max(0, #filtered - ROWS_PER_PAGE)
+        if pr.offset > maxOff then pr.offset = maxOff end
+        if pr.offset < 0 then pr.offset = 0 end
+
+        for i = 1, ROWS_PER_PAGE do
+            local row = UI.presetRows[i]
+            local it = filtered[pr.offset + i]
+            if it then
+                row._item = it
+                local td = TIER_LABELS[it.tier] or TIER_LABELS[1]
+                local kindTag = ""
+                if it.kind == "C" then
+                    kindTag = string.format(" |cffffd700[C:%d]|r", it.count or 2)
+                elseif it.kind == "A" then
+                    kindTag = string.format(" |cffff7744[Army:%d]|r", it.count or 10)
+                end
+                local shortName = it.name
+                if string.len(shortName) > 27 then
+                    shortName = string.sub(shortName, 1, 25) .. ".."
+                end
+                row.lbl:SetText(string.format("%s[%s]|r %s%s", td.color, td.short, shortName, kindTag))
+
+                local rec = GetPresetBestiaryRecord(it.id, it.name)
+                if rec and (rec.kills or 0) > 0 then
+                    row.badge:SetText("|cff40ff80x" .. tostring(rec.kills) .. "|r")
+                else
+                    row.badge:SetText("|cff666666New|r")
+                end
+                row:Show()
+            else
+                row._item = nil
+                row:Hide()
+            end
+        end
+
+        if UI.presetPageLbl then
+            if #filtered == 0 then
+                UI.presetPageLbl:SetText("|cff8888880 matches|r")
+            else
+                local sIdx = pr.offset + 1
+                local eIdx = math.min(#filtered, pr.offset + ROWS_PER_PAGE)
+                UI.presetPageLbl:SetText(string.format("%d–%d / %d", sIdx, eIdx, #filtered))
+            end
+        end
+    end
+end
+
+--- TAB 3, TAB 4 & TAB 5: Live RAM Config, Affixes & Rewards ---
+do
+    local tab2 = tabContents[3]
 
     local sHdr = tab2:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     sHdr:SetPoint("TOPLEFT", 4, -2)
@@ -741,54 +1709,529 @@ do
     bRest:SetText("Restore .conf")
     bRest:SetScript("OnClick", function() SendServerCmd(".reload config") end)
 
-    --- TAB 3: Rewards per Tier & Streak ---
-    local tab3 = tabContents[3]
+    --- TAB 3: Affixes Quick Pool Selector & Live Tester ---
+    local tabAfx = tabContents[4]
+
+    local afxHdr = tabAfx:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    afxHdr:SetPoint("TOPLEFT", 4, -2)
+    afxHdr:SetText("Bounty Affixes — Quick Pool Selector & Live Tester (8 Traits)")
+
+    local afxBox = CreateFrame("Frame", nil, tabAfx)
+    afxBox:SetPoint("TOPLEFT", 2, -20)
+    afxBox:SetPoint("TOPRIGHT", -2, -20)
+    afxBox:SetHeight(40)
+    ApplyBackdrop(afxBox, 0.72, 0.25, 0.65, 0.90)
+
+    UI.afxStatusLine = afxBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    UI.afxStatusLine:SetPoint("TOPLEFT", 8, -6)
+    UI.afxStatusLine:SetPoint("TOPRIGHT", -8, -6)
+    UI.afxStatusLine:SetJustifyH("LEFT")
+
+    UI.afxPoolLine = afxBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    UI.afxPoolLine:SetPoint("TOPLEFT", 8, -22)
+    UI.afxPoolLine:SetPoint("TOPRIGHT", -8, -22)
+    UI.afxPoolLine:SetJustifyH("LEFT")
+
+    -- Row 1: Master Controls
+    UI.afxMasterBtn = CreateFrame("Button", nil, tabAfx, "UIPanelButtonTemplate")
+    UI.afxMasterBtn:SetSize(108, 22)
+    UI.afxMasterBtn:SetPoint("TOPLEFT", 4, -66)
+    UI.afxMasterBtn:SetScript("OnClick", function() SendServerCmd(".gsobj set bountyaffix") end)
+
+    local bAfxAll = CreateFrame("Button", nil, tabAfx, "UIPanelButtonTemplate")
+    bAfxAll:SetSize(68, 22)
+    bAfxAll:SetPoint("LEFT", UI.afxMasterBtn, "RIGHT", 4, 0)
+    bAfxAll:SetText("|cff40ff80All (8)|r")
+    bAfxAll:SetScript("OnClick", function() ApplyAffixPoolMask(255) end)
+
+    local bAfxNone = CreateFrame("Button", nil, tabAfx, "UIPanelButtonTemplate")
+    bAfxNone:SetSize(58, 22)
+    bAfxNone:SetPoint("LEFT", bAfxAll, "RIGHT", 4, 0)
+    bAfxNone:SetText("|cffff6666None|r")
+    bAfxNone:SetScript("OnClick", function() ApplyAffixPoolMask(0) end)
+
+    UI.afxCountBtn = CreateFrame("Button", nil, tabAfx, "UIPanelButtonTemplate")
+    UI.afxCountBtn:SetSize(82, 22)
+    UI.afxCountBtn:SetPoint("LEFT", bAfxNone, "RIGHT", 4, 0)
+    UI.afxCountBtn:SetScript("OnClick", function()
+        local nxt = ((OBJ.cfg.bountyAffixCnt or 1) + 1) % 3
+        OBJ.cfg.bountyAffixCnt = nxt
+        SendServerCmd(".gsobj set bountyaffixcount " .. tostring(nxt))
+        if RefreshPanelUI then RefreshPanelUI() end
+    end)
+
+    local bAfxClear = CreateFrame("Button", nil, tabAfx, "UIPanelButtonTemplate")
+    bAfxClear:SetSize(86, 22)
+    bAfxClear:SetPoint("LEFT", UI.afxCountBtn, "RIGHT", 4, 0)
+    bAfxClear:SetText("Clear Boss")
+    bAfxClear:SetScript("OnClick", function() SendServerCmd(".gsobj bounty clear") end)
+
+    -- Row 2: Full Instant Test Spawn Bar (T1 / T2 / T3 / Random)
+    local bAfxSpT1 = CreateFrame("Button", nil, tabAfx, "UIPanelButtonTemplate")
+    bAfxSpT1:SetSize(101, 22)
+    bAfxSpT1:SetPoint("TOPLEFT", 4, -92)
+    bAfxSpT1:SetText("|cff66eeffSpawn T1|r")
+    bAfxSpT1:SetScript("OnClick", function() SendServerCmd(".gsobj bounty 1") end)
+
+    local bAfxSpT2 = CreateFrame("Button", nil, tabAfx, "UIPanelButtonTemplate")
+    bAfxSpT2:SetSize(101, 22)
+    bAfxSpT2:SetPoint("LEFT", bAfxSpT1, "RIGHT", 4, 0)
+    bAfxSpT2:SetText("|cffffaa33Spawn T2|r")
+    bAfxSpT2:SetScript("OnClick", function() SendServerCmd(".gsobj bounty 2") end)
+
+    local bAfxSpT3 = CreateFrame("Button", nil, tabAfx, "UIPanelButtonTemplate")
+    bAfxSpT3:SetSize(101, 22)
+    bAfxSpT3:SetPoint("LEFT", bAfxSpT2, "RIGHT", 4, 0)
+    bAfxSpT3:SetText("|cffff5555Spawn T3|r")
+    bAfxSpT3:SetScript("OnClick", function() SendServerCmd(".gsobj bounty 3") end)
+
+    local bAfxSpRnd = CreateFrame("Button", nil, tabAfx, "UIPanelButtonTemplate")
+    bAfxSpRnd:SetSize(101, 22)
+    bAfxSpRnd:SetPoint("LEFT", bAfxSpT3, "RIGHT", 4, 0)
+    bAfxSpRnd:SetText("Spawn Rnd")
+    bAfxSpRnd:SetScript("OnClick", function() SendServerCmd(".gsobj bounty spawn") end)
+
+    -- 8 Affix buttons (2 columns x 4 rows: Toggle button + Solo test button + Hover Tooltips)
+    local afxGridHdr = tabAfx:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    afxGridHdr:SetPoint("TOPLEFT", 4, -121)
+    afxGridHdr:SetText("Hover trait for mechanics  |  Click to Toggle  |  'Solo' forces ONLY that affix")
+
+    UI.afxToggleBtns = {}
+    for idx, def in ipairs(BOUNTY_AFFIXES) do
+        local col = (idx - 1) % 2
+        local row = math.floor((idx - 1) / 2)
+        local xOff = 4 + col * 210
+        local yOff = -137 - row * 25
+
+        local togBtn = CreateFrame("Button", nil, tabAfx, "UIPanelButtonTemplate")
+        togBtn:SetSize(150, 22)
+        togBtn:SetPoint("TOPLEFT", xOff, yOff)
+        togBtn:SetScript("OnClick", function()
+            local cur = OBJ.cfg.affixPoolMask or 255
+            local nextMask = HasBit(cur, def.bit) and (cur - def.bit) or (cur + def.bit)
+            ApplyAffixPoolMask(nextMask)
+        end)
+        togBtn:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:AddLine(def.color .. def.name .. "|r")
+            GameTooltip:AddLine(def.desc or "", 1, 1, 1, true)
+            GameTooltip:AddLine("Click to toggle in active pool.", 0.6, 0.9, 0.6)
+            GameTooltip:Show()
+        end)
+        togBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        UI.afxToggleBtns[def.bit] = togBtn
+
+        local soloBtn = CreateFrame("Button", nil, tabAfx, "UIPanelButtonTemplate")
+        soloBtn:SetSize(52, 22)
+        soloBtn:SetPoint("LEFT", togBtn, "RIGHT", 4, 0)
+        soloBtn:SetText("Solo")
+        soloBtn:SetScript("OnClick", function()
+            ApplyAffixPoolMask(def.bit)
+            PrintMsg("Affix pool forced SOLO: " .. def.color .. def.name .. "|r (click Spawn T1/T2/T3 to test)")
+        end)
+        soloBtn:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:AddLine("Force ONLY " .. def.color .. def.name .. "|r")
+            GameTooltip:AddLine("Overrides even thematic .ini presets so you can test this affix immediately.", 0.9, 0.9, 0.9, true)
+            GameTooltip:Show()
+        end)
+        soloBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    end
+
+    -- Quick Archetype Presets row
+    local afxPreHdr = tabAfx:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    afxPreHdr:SetPoint("TOPLEFT", 4, -242)
+    afxPreHdr:SetText("Quick Archetype Pools")
+
+    local afxPresets = {
+        { lbl = "Anti-Melee",  mask = 4 + 2 + 32,       desc = "Thornguard + Frostborn + Venomous" },
+        { lbl = "Anti-Caster", mask = 16 + 64 + 2,      desc = "Shadowveil + Arcanebound + Frostborn" },
+        { lbl = "Elements",    mask = 1 + 2 + 8 + 128,  desc = "Flame + Frost + Storm + Tide" },
+        { lbl = "New 4 Only",  mask = 8 + 32 + 64 + 128, desc = "Stormcaller + Venomous + Arcanebound + Tidecaller" },
+    }
+    for i, ap in ipairs(afxPresets) do
+        local pb = CreateFrame("Button", nil, tabAfx, "UIPanelButtonTemplate")
+        pb:SetSize(101, 21)
+        pb:SetPoint("TOPLEFT", 4 + (i - 1) * 105, -258)
+        pb:SetText(ap.lbl)
+        pb:SetScript("OnClick", function()
+            ApplyAffixPoolMask(ap.mask)
+            PrintMsg("Affix preset applied: " .. ap.desc)
+        end)
+        pb:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:AddLine(ap.lbl, 1, 0.85, 0.2)
+            GameTooltip:AddLine(ap.desc, 1, 1, 1, true)
+            GameTooltip:Show()
+        end)
+        pb:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    end
+
+    -- Live RAM Quick-Tuning for key affix parameters
+    local afxTuneHdr = tabAfx:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    afxTuneHdr:SetPoint("TOPLEFT", 4, -288)
+    afxTuneHdr:SetText("Live Affix Tuning (RAM-Only — full keys via .gsobj set)")
+
+    local function AddFloatPair(parent, yOff, l1, k1, cmd1, min1, max1, isF1, l2, k2, cmd2, min2, max2, isF2)
+        local fs1 = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        fs1:SetPoint("TOPLEFT", 4, yOff)
+        fs1:SetText(l1)
+
+        local function Sub1()
+            local v = isF1 and ParseInputFloat(UI.cfgBoxes[k1], min1, max1) or ParseInputNumber(UI.cfgBoxes[k1], min1, max1)
+            if v ~= nil then
+                OBJ.cfg[k1] = v
+                SendServerCmd(".gsobj set " .. cmd1 .. " " .. tostring(v))
+            end
+        end
+        local eb1 = CreateNumericBox(parent, "GSO_Cfg_" .. k1, 54, 6, Sub1)
+        eb1:SetPoint("TOPLEFT", 106, yOff + 4)
+        UI.cfgBoxes[k1] = eb1
+
+        local b1 = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+        b1:SetSize(38, 18)
+        b1:SetPoint("LEFT", eb1, "RIGHT", 4, 0)
+        b1:SetText("Set")
+        b1:SetScript("OnClick", Sub1)
+
+        if l2 then
+            local fs2 = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            fs2:SetPoint("TOPLEFT", 218, yOff)
+            fs2:SetText(l2)
+
+            local function Sub2()
+                local v = isF2 and ParseInputFloat(UI.cfgBoxes[k2], min2, max2) or ParseInputNumber(UI.cfgBoxes[k2], min2, max2)
+                if v ~= nil then
+                    OBJ.cfg[k2] = v
+                    SendServerCmd(".gsobj set " .. cmd2 .. " " .. tostring(v))
+                end
+            end
+            local eb2 = CreateNumericBox(parent, "GSO_Cfg_" .. k2, 54, 6, Sub2)
+            eb2:SetPoint("TOPLEFT", 322, yOff + 4)
+            UI.cfgBoxes[k2] = eb2
+
+            local b2 = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+            b2:SetSize(38, 18)
+            b2:SetPoint("LEFT", eb2, "RIGHT", 4, 0)
+            b2:SetText("Set")
+            b2:SetScript("OnClick", Sub2)
+        end
+    end
+
+    AddFloatPair(tabAfx, -310, "Thorn Refl%:", "afxThornRefl",  "thornrefl",  0, 100, false, "Shadw Refl%:", "afxShadowRefl", "shadowrefl", 0, 100, false)
+    AddFloatPair(tabAfx, -336, "Storm KB yd:", "afxStormKb",    "stormkb",    0, 50,  true,  "Frost Slow%:", "afxFrostSlow",  "frostslow",  0, 90,  false)
+    AddFloatPair(tabAfx, -362, "Arcane Mna%:", "afxArcaneMana",    "arcanemana",    0, 500,    false, "Tide Heal%:",  "afxTideHeal",     "tideheal",     0.1, 25,     true)
+    AddFloatPair(tabAfx, -388, "Dispel Re(ms):", "afxDispelReapply", "dispelreapply", 0, 120000, false, "Storm Re(ms):", "afxStormReapply", "stormreapply", 0,   120000, false)
+
+    local afxFoot = tabAfx:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    afxFoot:SetPoint("TOPLEFT", 4, -422)
+    afxFoot:SetWidth(316)
+    afxFoot:SetJustifyH("LEFT")
+    afxFoot:SetText("Set Storm KB to 0 to disable knockback, or Dispel/Storm Re(ms) to 0 to prevent buff reapplication.")
+
+    local bRestAfx = CreateFrame("Button", nil, tabAfx, "UIPanelButtonTemplate")
+    bRestAfx:SetSize(120, 22)
+    bRestAfx:SetPoint("TOPRIGHT", -4, -422)
+    bRestAfx:SetText("Restore .conf")
+    bRestAfx:SetScript("OnClick", function() SendServerCmd(".reload config") end)
+
+    --- TAB 5: Rewards, Currency Presets, Custom Item & Multipliers ---
+    local tab3 = tabContents[5]
 
     local rHdr = tab3:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     rHdr:SetPoint("TOPLEFT", 4, -2)
-    rHdr:SetText("Tier Rewards, Emblems & Streak Tuning (RAM-Only)")
+    rHdr:SetText("Currency Preset (WotLK Emblems & TBC Badge)")
 
-    AddPair(tab3, -26, "Emblem ID:", "emblemId", "emblemid", 0, 999999, nil, nil, nil, 0, 0)
+    UI.rewActiveCurr = tab3:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    UI.rewActiveCurr:SetPoint("TOPRIGHT", -4, -3)
+    UI.rewActiveCurr:SetJustifyH("RIGHT")
 
-    local embPresets = {
-        { lbl = "Frost (49426)",   id = 49426 },
-        { lbl = "Triumph (47241)", id = 47241 },
-        { lbl = "None (0)",        id = 0 },
+    -- 7 Currency Preset Buttons (Row 1: 4 WotLK Emblems | Row 2: Frost, TBC Badge of Justice, None)
+    UI.currPresetBtns = {}
+    local row1Specs = {
+        { idx = 1, x = 4,   w = 108 },
+        { idx = 2, x = 116, w = 108 },
+        { idx = 3, x = 228, w = 108 },
+        { idx = 4, x = 340, w = 108 },
     }
-    for i, ep in ipairs(embPresets) do
+    local row2Specs = {
+        { idx = 5, x = 4,   w = 144 },
+        { idx = 6, x = 152, w = 148 },
+        { idx = 7, x = 304, w = 144 },
+    }
+
+    local function BuildCurrencyBtn(spec, yPos)
+        local cp = CURRENCY_PRESETS[spec.idx]
         local pb = CreateFrame("Button", nil, tab3, "UIPanelButtonTemplate")
-        pb:SetSize(128, 20)
-        pb:SetPoint("TOPLEFT", 4 + (i - 1) * 133, -54)
-        pb:SetText(ep.lbl)
-        pb:SetScript("OnClick", function() SendServerCmd(".gsobj set emblemid " .. tostring(ep.id)) end)
+        pb:SetSize(spec.w, 20)
+        pb:SetPoint("TOPLEFT", spec.x, yPos)
+        pb:SetText(cp.short)
+        pb:SetScript("OnClick", function()
+            OBJ.cfg.emblemId = cp.id
+            SendServerCmd(".gsobj set emblemid " .. tostring(cp.id))
+            if RefreshPanelUI then RefreshPanelUI() end
+        end)
+        pb:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:AddLine(cp.full .. " |cff888888(ID: " .. tostring(cp.id) .. ")|r", 1, 0.85, 0.2)
+            GameTooltip:AddLine("Requirement: " .. cp.req, 0.85, 0.85, 0.85)
+            GameTooltip:AddLine("Click to set as active objective currency.", 0.6, 0.9, 0.6)
+            GameTooltip:Show()
+        end)
+        pb:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        UI.currPresetBtns[cp.id] = pb
     end
 
-    AddPair(tab3, -86,  "T1 Gold:",     "t1Gold",         "t1gold",         0, 10000, "T1 Emb:",     "t1Emb",          "t1emb",          0, 100)
-    AddPair(tab3, -112, "T2 Gold:",     "t2Gold",         "t2gold",         0, 10000, "T2 Emb:",     "t2Emb",          "t2emb",          0, 100)
-    AddPair(tab3, -138, "T3 Gold:",     "t3Gold",         "t3gold",         0, 10000, "T3 Emb:",     "t3Emb",          "t3emb",          0, 100)
-    AddPair(tab3, -164, "Zone Gold:",   "zoneGold",       "zonegold",       0, 10000, "Zone Emb:",   "zoneEmb",        "zoneemb",        0, 100)
-    AddPair(tab3, -190, "Dun Gold:",    "dunGold",        "dungold",        0, 10000, "Dun Emb:",    "dunEmb",         "dunemb",         0, 100)
-    AddPair(tab3, -216, "Raid Gold:",   "raidGold",       "raidgold",       0, 10000, "Raid Emb:",   "raidEmb",        "raidemb",        0, 100)
-    AddPair(tab3, -242, "Daily Gold:",  "dailyGold",      "dailygold",      0, 10000, "Daily Emb:",  "dailyEmb",       "dailyemb",       0, 100)
-    AddPair(tab3, -268, "Affix +%:",    "bountyAffixPct", "bountyaffixpct", 0, 200,   "2-Afx Emb:",  "bountyAffixEmb", "bountyaffixemb", 0, 20)
-    AddPair(tab3, -294, "Streak +%:",   "streakPct",      "streakpct",      0, 100,   "Streak Max:", "streakMax",      "streakmax",      1, 20)
+    for _, sp in ipairs(row1Specs) do BuildCurrencyBtn(sp, -20) end
+    for _, sp in ipairs(row2Specs) do BuildCurrencyBtn(sp, -43) end
+
+    -- Custom Bonus / Replacement Item Section (Replaces old Emblem ID box)
+    local itemBox = CreateFrame("Frame", nil, tab3)
+    itemBox:SetPoint("TOPLEFT", 2, -68)
+    itemBox:SetPoint("TOPRIGHT", -2, -68)
+    itemBox:SetHeight(74)
+    ApplyBackdrop(itemBox, 0.72, 0.45, 0.35, 0.85)
+
+    local ciHdr = itemBox:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    ciHdr:SetPoint("TOPLEFT", 8, -6)
+    ciHdr:SetText("Custom Item Reward (Extra or Replacement)")
+
+    UI.rewCustomItemPreview = itemBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    UI.rewCustomItemPreview:SetPoint("TOPRIGHT", -8, -6)
+    UI.rewCustomItemPreview:SetWidth(205)
+    UI.rewCustomItemPreview:SetJustifyH("RIGHT")
+
+    -- Custom Item Row 1: Item ID | Quantity | Chance %
+    local function AddItemField(xLbl, lblTxt, xBox, boxW, cfgKey, cmdName, minV, maxV, tipTitle, tipDesc)
+        local fs = itemBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        fs:SetPoint("TOPLEFT", xLbl, -25)
+        fs:SetText(lblTxt)
+
+        local function Sub()
+            local v = ParseInputNumber(UI.cfgBoxes[cfgKey], minV, maxV)
+            if v ~= nil then
+                OBJ.cfg[cfgKey] = v
+                SendServerCmd(".gsobj set " .. cmdName .. " " .. tostring(v))
+                if RefreshPanelUI then RefreshPanelUI() end
+            end
+        end
+        local eb = CreateNumericBox(itemBox, "GSO_Cfg_" .. cfgKey, boxW, 6, Sub)
+        eb:SetPoint("TOPLEFT", xBox, -21)
+        UI.cfgBoxes[cfgKey] = eb
+
+        local btn = CreateFrame("Button", nil, itemBox, "UIPanelButtonTemplate")
+        btn:SetSize(34, 18)
+        btn:SetPoint("LEFT", eb, "RIGHT", 3, 0)
+        btn:SetText("Set")
+        btn:SetScript("OnClick", Sub)
+
+        if tipTitle then
+            eb:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_TOP")
+                GameTooltip:AddLine(tipTitle, 1, 0.85, 0.2)
+                GameTooltip:AddLine(tipDesc, 1, 1, 1, true)
+                GameTooltip:Show()
+            end)
+            eb:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        end
+    end
+
+    AddItemField(8,   "Item ID:",  56,  54, "customItemId",     "itemid",     0, 999999,
+        "Custom Reward Item ID", "Any valid WoW 3.3.5a Item ID (0 = disabled). Can be given IN ADDITION to or INSTEAD OF the selected Emblem/Badge.")
+    AddItemField(158, "Qty:",      186, 36, "customItemCount",  "itemcount",  0, 100,
+        "Custom Item Quantity", "Set 1-100 for a fixed quantity, or set 0 to match each objective's Emblems / Badges amount.")
+    AddItemField(270, "Chance %:", 332, 36, "customItemChance", "itemchance", 1, 100,
+        "Custom Item Drop Chance (%)", "Percentage chance (1-100%) to grant this custom item when a matching objective completes.")
+
+    -- Custom Item Row 2: Mode (+Add vs Replace) | Applies To Scope | Clear
+    UI.rewItemModeBtn = CreateFrame("Button", nil, itemBox, "UIPanelButtonTemplate")
+    UI.rewItemModeBtn:SetSize(166, 20)
+    UI.rewItemModeBtn:SetPoint("TOPLEFT", 8, -47)
+    UI.rewItemModeBtn:SetScript("OnClick", function()
+        OBJ.cfg.customItemMode = (OBJ.cfg.customItemMode == 0) and 1 or 0
+        SendServerCmd(".gsobj set itemmode " .. tostring(OBJ.cfg.customItemMode))
+        if RefreshPanelUI then RefreshPanelUI() end
+    end)
+    UI.rewItemModeBtn:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine("Custom Item Mode", 1, 0.85, 0.2)
+        GameTooltip:AddLine("|cff40ff80+ Add to Emblem:|r Grants BOTH the selected Emblem/Badge AND this Custom Item.", 1, 1, 1, true)
+        GameTooltip:AddLine("|cffffaa33Replace Emblem:|r Grants ONLY this Custom Item instead of Emblems on matching objectives.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    UI.rewItemModeBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+    UI.rewItemScopeBtn = CreateFrame("Button", nil, itemBox, "UIPanelButtonTemplate")
+    UI.rewItemScopeBtn:SetSize(184, 20)
+    UI.rewItemScopeBtn:SetPoint("LEFT", UI.rewItemModeBtn, "RIGHT", 6, 0)
+    UI.rewItemScopeBtn:SetScript("OnClick", function()
+        OBJ.cfg.customItemScope = ((OBJ.cfg.customItemScope or 0) + 1) % 4
+        SendServerCmd(".gsobj set itemscope " .. tostring(OBJ.cfg.customItemScope))
+        if RefreshPanelUI then RefreshPanelUI() end
+    end)
+    UI.rewItemScopeBtn:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine("Which Objectives Grant This Item", 1, 0.85, 0.2)
+        GameTooltip:AddLine("Cycles between: All Objectives -> Bounties Only -> Dungeons, Raids & Tier 3 -> Non-Bounty Only (Zone, Dun, Raid, Daily).", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    UI.rewItemScopeBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+    local bClrItem = CreateFrame("Button", nil, itemBox, "UIPanelButtonTemplate")
+    bClrItem:SetSize(72, 20)
+    bClrItem:SetPoint("LEFT", UI.rewItemScopeBtn, "RIGHT", 6, 0)
+    bClrItem:SetText("Disable")
+    bClrItem:SetScript("OnClick", function()
+        OBJ.cfg.customItemId = 0
+        SendServerCmd(".gsobj set itemid 0")
+        if RefreshPanelUI then RefreshPanelUI() end
+    end)
+
+    -- Clear Full-Name Table: Objective Type | Gold (Lv 80) | Emblems / Badges
+    local colObj = tab3:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    colObj:SetPoint("TOPLEFT", 6, -150)
+    colObj:SetText("Objective Type")
+
+    local colGold = tab3:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    colGold:SetPoint("TOPLEFT", 186, -150)
+    colGold:SetText("Gold (Lv 80)")
+
+    local colTok = tab3:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    colTok:SetPoint("TOPLEFT", 316, -150)
+    colTok:SetText("Emblems / Badges")
+
+    local rewardRows = {
+        { lbl = "|cff66eeffTier 1 Bounty (Lieutenant)|r", gKey = "t1Gold",    gCmd = "t1gold",    eKey = "t1Emb",    eCmd = "t1emb" },
+        { lbl = "|cffffaa33Tier 2 Bounty (Champion)|r",   gKey = "t2Gold",    gCmd = "t2gold",    eKey = "t2Emb",    eCmd = "t2emb" },
+        { lbl = "|cffff5555Tier 3 Bounty (Nemesis)|r",    gKey = "t3Gold",    gCmd = "t3gold",    eKey = "t3Emb",    eCmd = "t3emb" },
+        { lbl = "Zone Objective",                         gKey = "zoneGold",  gCmd = "zonegold",  eKey = "zoneEmb",  eCmd = "zoneemb" },
+        { lbl = "Dungeon Objective",                      gKey = "dunGold",   gCmd = "dungold",   eKey = "dunEmb",   eCmd = "dunemb" },
+        { lbl = "Raid Objective",                         gKey = "raidGold",  gCmd = "raidgold",  eKey = "raidEmb",  eCmd = "raidemb" },
+        { lbl = "Daily Contract",                         gKey = "dailyGold", gCmd = "dailygold", eKey = "dailyEmb", eCmd = "dailyemb" },
+    }
+
+    for idx, rDef in ipairs(rewardRows) do
+        local yRow = -168 - (idx - 1) * 23
+
+        local strip = tab3:CreateTexture(nil, "BACKGROUND")
+        strip:SetPoint("TOPLEFT", 2, yRow + 3)
+        strip:SetPoint("TOPRIGHT", -2, yRow + 3)
+        strip:SetHeight(21)
+        if (idx % 2) == 0 then
+            strip:SetTexture(0.12, 0.16, 0.22, 0.32)
+        else
+            strip:SetTexture(0.06, 0.09, 0.14, 0.18)
+        end
+
+        local lbl = tab3:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        lbl:SetPoint("TOPLEFT", 6, yRow - 2)
+        lbl:SetWidth(176)
+        lbl:SetJustifyH("LEFT")
+        lbl:SetText(rDef.lbl)
+
+        local function SubG()
+            local v = ParseInputNumber(UI.cfgBoxes[rDef.gKey], 0, 10000)
+            if v ~= nil then
+                OBJ.cfg[rDef.gKey] = v
+                SendServerCmd(".gsobj set " .. rDef.gCmd .. " " .. tostring(v))
+            end
+        end
+        local ebG = CreateNumericBox(tab3, "GSO_Cfg_" .. rDef.gKey, 48, 5, SubG)
+        ebG:SetPoint("TOPLEFT", 188, yRow + 2)
+        UI.cfgBoxes[rDef.gKey] = ebG
+
+        local bG = CreateFrame("Button", nil, tab3, "UIPanelButtonTemplate")
+        bG:SetSize(36, 18)
+        bG:SetPoint("LEFT", ebG, "RIGHT", 4, 0)
+        bG:SetText("Set")
+        bG:SetScript("OnClick", SubG)
+
+        local function SubE()
+            local v = ParseInputNumber(UI.cfgBoxes[rDef.eKey], 0, 100)
+            if v ~= nil then
+                OBJ.cfg[rDef.eKey] = v
+                SendServerCmd(".gsobj set " .. rDef.eCmd .. " " .. tostring(v))
+            end
+        end
+        local ebE = CreateNumericBox(tab3, "GSO_Cfg_" .. rDef.eKey, 44, 3, SubE)
+        ebE:SetPoint("TOPLEFT", 322, yRow + 2)
+        UI.cfgBoxes[rDef.eKey] = ebE
+
+        local bE = CreateFrame("Button", nil, tab3, "UIPanelButtonTemplate")
+        bE:SetSize(36, 18)
+        bE:SetPoint("LEFT", ebE, "RIGHT", 4, 0)
+        bE:SetText("Set")
+        bE:SetScript("OnClick", SubE)
+    end
+
+    -- Affix & Session Streak Multipliers (Full clear labels, zero contractions)
+    local multHdr = tab3:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    multHdr:SetPoint("TOPLEFT", 4, -338)
+    multHdr:SetText("Affix & Session Streak Multipliers")
+
+    local function AddBonusPair(yOff, l1, k1, cmd1, min1, max1, l2, k2, cmd2, min2, max2)
+        local fs1 = tab3:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        fs1:SetPoint("TOPLEFT", 6, yOff)
+        fs1:SetText(l1)
+
+        local function Sub1()
+            local v = ParseInputNumber(UI.cfgBoxes[k1], min1, max1)
+            if v ~= nil then
+                OBJ.cfg[k1] = v
+                SendServerCmd(".gsobj set " .. cmd1 .. " " .. tostring(v))
+            end
+        end
+        local eb1 = CreateNumericBox(tab3, "GSO_Cfg_" .. k1, 42, 4, Sub1)
+        eb1:SetPoint("TOPLEFT", 122, yOff + 4)
+        UI.cfgBoxes[k1] = eb1
+
+        local b1 = CreateFrame("Button", nil, tab3, "UIPanelButtonTemplate")
+        b1:SetSize(36, 18)
+        b1:SetPoint("LEFT", eb1, "RIGHT", 4, 0)
+        b1:SetText("Set")
+        b1:SetScript("OnClick", Sub1)
+
+        local fs2 = tab3:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        fs2:SetPoint("TOPLEFT", 218, yOff)
+        fs2:SetText(l2)
+
+        local function Sub2()
+            local v = ParseInputNumber(UI.cfgBoxes[k2], min2, max2)
+            if v ~= nil then
+                OBJ.cfg[k2] = v
+                SendServerCmd(".gsobj set " .. cmd2 .. " " .. tostring(v))
+            end
+        end
+        local eb2 = CreateNumericBox(tab3, "GSO_Cfg_" .. k2, 42, 4, Sub2)
+        eb2:SetPoint("TOPLEFT", 358, yOff + 4)
+        UI.cfgBoxes[k2] = eb2
+
+        local b2 = CreateFrame("Button", nil, tab3, "UIPanelButtonTemplate")
+        b2:SetSize(36, 18)
+        b2:SetPoint("LEFT", eb2, "RIGHT", 4, 0)
+        b2:SetText("Set")
+        b2:SetScript("OnClick", Sub2)
+    end
+
+    AddBonusPair(-358, "Affix Bonus (%):",  "bountyAffixPct", "bountyaffixpct", 0, 200, "2-Affix Extra Tokens:", "bountyAffixEmb", "bountyaffixemb", 0, 20)
+    AddBonusPair(-384, "Streak Bonus (%):", "streakPct",      "streakpct",      0, 100, "Max Streak Stacks:",    "streakMax",      "streakmax",      1, 20)
 
     local rFoot = tab3:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    rFoot:SetPoint("TOPLEFT", 4, -332)
-    rFoot:SetWidth(270)
+    rFoot:SetPoint("TOPLEFT", 4, -418)
+    rFoot:SetWidth(316)
     rFoot:SetJustifyH("LEFT")
-    rFoot:SetText("Set Emblem ID to 0 for Gold & XP only. Presets can also grant custom DonorLoot & BonusItems per GUID.")
+    rFoot:SetText("Custom Item Qty 0 matches each objective's Token count. Gold scales down below max level.")
 
     local bRest3 = CreateFrame("Button", nil, tab3, "UIPanelButtonTemplate")
-    bRest3:SetSize(124, 22)
-    bRest3:SetPoint("TOPRIGHT", -4, -332)
+    bRest3:SetSize(120, 22)
+    bRest3:SetPoint("TOPRIGHT", -4, -418)
     bRest3:SetText("Restore .conf")
     bRest3:SetScript("OnClick", function() SendServerCmd(".reload config") end)
 end
 
---- TAB 4: Session Stats & Community Presets ---
+--- TAB 5: Session Stats & Community Presets ---
 do
-    local tab4 = tabContents[4]
+    local tab4 = tabContents[6]
 
     local sHdr = tab4:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     sHdr:SetPoint("TOPLEFT", 4, -2)
@@ -797,11 +2240,11 @@ do
     local sBox = CreateFrame("Frame", nil, tab4)
     sBox:SetPoint("TOPLEFT", 2, -20)
     sBox:SetPoint("TOPRIGHT", -2, -20)
-    sBox:SetHeight(184)
+    sBox:SetHeight(204)
     ApplyBackdrop(sBox, 0.72, 0.25, 0.65, 0.85)
 
     UI.statLines = {}
-    for i = 1, 9 do
+    for i = 1, 10 do
         local fs = sBox:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         fs:SetPoint("TOPLEFT", 10, -10 - (i - 1) * 18)
         fs:SetPoint("TOPRIGHT", -10, -10 - (i - 1) * 18)
@@ -810,39 +2253,63 @@ do
     end
 
     local bResetStreak = CreateFrame("Button", nil, tab4, "UIPanelButtonTemplate")
-    bResetStreak:SetSize(196, 22)
-    bResetStreak:SetPoint("TOPLEFT", 4, -214)
+    bResetStreak:SetSize(206, 22)
+    bResetStreak:SetPoint("TOPLEFT", 4, -234)
     bResetStreak:SetText("Reset Active Streak")
     bResetStreak:SetScript("OnClick", function() SendServerCmd(".gsobj resetstreak") end)
 
     local bRefreshStats = CreateFrame("Button", nil, tab4, "UIPanelButtonTemplate")
-    bRefreshStats:SetSize(196, 22)
+    bRefreshStats:SetSize(206, 22)
     bRefreshStats:SetPoint("LEFT", bResetStreak, "RIGHT", 8, 0)
     bRefreshStats:SetText("Refresh Stats")
     bRefreshStats:SetScript("OnClick", function() SendServerCmd(".gsobj sync") end)
 
     local bReloadPacks = CreateFrame("Button", nil, tab4, "UIPanelButtonTemplate")
-    bReloadPacks:SetSize(196, 22)
-    bReloadPacks:SetPoint("TOPLEFT", 4, -242)
+    bReloadPacks:SetSize(206, 22)
+    bReloadPacks:SetPoint("TOPLEFT", 4, -262)
     bReloadPacks:SetText("Reload .ini Packs (.gsobj reload)")
-    bReloadPacks:SetScript("OnClick", function() SendServerCmd(".gsobj reload") end)
+    bReloadPacks:SetScript("OnClick", function()
+        OBJ.presets.loaded = false
+        SendServerCmd(".gsobj reload")
+    end)
 
     local bExportPacks = CreateFrame("Button", nil, tab4, "UIPanelButtonTemplate")
-    bExportPacks:SetSize(196, 22)
+    bExportPacks:SetSize(206, 22)
     bExportPacks:SetPoint("LEFT", bReloadPacks, "RIGHT", 8, 0)
     bExportPacks:SetText("Export Default .ini Packs")
     bExportPacks:SetScript("OnClick", function() SendServerCmd(".gsobj export") end)
 
+    local bOpenBestiary = CreateFrame("Button", nil, tab4, "UIPanelButtonTemplate")
+    bOpenBestiary:SetSize(206, 22)
+    bOpenBestiary:SetPoint("TOPLEFT", 4, -290)
+    bOpenBestiary:SetText("|cff40ff80Open Preset Browser / Bestiary|r")
+    bOpenBestiary:SetScript("OnClick", function() SelectTab(2) end)
+
+    local bResetBestiary = CreateFrame("Button", nil, tab4, "UIPanelButtonTemplate")
+    bResetBestiary:SetSize(206, 22)
+    bResetBestiary:SetPoint("LEFT", bOpenBestiary, "RIGHT", 8, 0)
+    bResetBestiary:SetText("Shift-Click: Reset Bestiary")
+    bResetBestiary:SetScript("OnClick", function()
+        if not IsShiftKeyDown() then
+            PrintMsg("Hold |cffffd700SHIFT|r and click again to clear your saved Bestiary history.")
+            return
+        end
+        if GlobalScalingObjectivesUIDB then GlobalScalingObjectivesUIDB.bestiary = {} end
+        PrintMsg("Bestiary history cleared.")
+        RefreshPanelUI()
+        if RefreshPresetBrowser then RefreshPresetBrowser() end
+    end)
+
     local packTip = tab4:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    packTip:SetPoint("TOPLEFT", 4, -276)
+    packTip:SetPoint("TOPLEFT", 4, -324)
     packTip:SetWidth(396)
     packTip:SetJustifyH("LEFT")
     packTip:SetText("Community packs: Drop any custom .ini file inside configs/modules/objectives/bounties/community/ and click 'Reload .ini Packs' to load new Nemesis bosses live without restarting!")
 end
 
---- TAB 5: Options ---
+--- TAB 6: Options ---
 do
-    local tab5 = tabContents[5]
+    local tab5 = tabContents[7]
 
     local optHdr = tab5:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     optHdr:SetPoint("TOPLEFT", 4, -2)
@@ -870,10 +2337,14 @@ do
     UI.optCBs = {
         CreateOptCB(-24,  "Show Floating Objectives Tracker HUD", "showHUD", function() RefreshTrackerHUD() end),
         CreateOptCB(-46,  "Lock Floating Tracker HUD position", "lockHUD"),
-        CreateOptCB(-68,  "Highlight exact Wanted Bounty GUID on creature tooltips", "showUnitTooltip"),
-        CreateOptCB(-90,  "Show Objective Complete celebration toasts", "showToasts"),
-        CreateOptCB(-112, "Play sound on objective completion", "playSounds"),
-        CreateOptCB(-134, "Show Minimap button", "showMinimap", function(val)
+        CreateOptCB(-68,  "Show Bounty Direction Arrow (cold-to-hot gradient)", "showArrow", function() RefreshBountyArrow(); RefreshTrackerHUD() end),
+        CreateOptCB(-90,  "Auto-hide Bounty Direction Arrow during combat", "hideArrowInCombat", function() RefreshBountyArrow() end),
+        CreateOptCB(-112, "Track nearby free world bounties with Arrow when idle", "trackFreeBounties", function() RefreshBountyArrow() end),
+        CreateOptCB(-134, "Lock Bounty Direction Arrow position", "lockArrow"),
+        CreateOptCB(-156, "Highlight exact Wanted Bounty GUID on creature tooltips", "showUnitTooltip"),
+        CreateOptCB(-178, "Show Objective Complete celebration toasts", "showToasts"),
+        CreateOptCB(-200, "Play sound on objective completion", "playSounds"),
+        CreateOptCB(-222, "Show Minimap button", "showMinimap", function(val)
             if GSO_MinimapButton then
                 if val then GSO_MinimapButton:Show() else GSO_MinimapButton:Hide() end
             end
@@ -881,36 +2352,42 @@ do
     }
 
     UI.btnDemo = CreateFrame("Button", nil, tab5, "UIPanelButtonTemplate")
-    UI.btnDemo:SetSize(196, 22)
-    UI.btnDemo:SetPoint("TOPLEFT", 4, -172)
-    UI.btnDemo:SetText("Preview Tracker & Toast")
+    UI.btnDemo:SetSize(208, 22)
+    UI.btnDemo:SetPoint("TOPLEFT", 4, -258)
+    UI.btnDemo:SetText("Preview HUD, Arrow & Toast")
     UI.btnDemo:SetScript("OnClick", function()
-        OBJ.demoMode = true
+        OBJ.demoMode = not OBJ.demoMode
         RefreshTrackerHUD()
-        ShowCompletionToast("T3 Nemesis", "Khepri-Ra [Flamebound, Thornguard]", 180, 6, 0, 1)
+        RefreshBountyArrow()
+        if OBJ.demoMode then
+            ShowCompletionToast("T3 Nemesis", "Khepri-Ra [Flamebound, Thornguard]", 180, 6, 0, 1)
+        end
     end)
 
     UI.btnResetPos = CreateFrame("Button", nil, tab5, "UIPanelButtonTemplate")
-    UI.btnResetPos:SetSize(196, 22)
+    UI.btnResetPos:SetSize(202, 22)
     UI.btnResetPos:SetPoint("LEFT", UI.btnDemo, "RIGHT", 8, 0)
-    UI.btnResetPos:SetText("Reset Window Positions")
+    UI.btnResetPos:SetText("Reset All Window Positions")
     UI.btnResetPos:SetScript("OnClick", function()
         trackerHUD:ClearAllPoints()
         trackerHUD:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", -220, -530)
+        bountyArrow:ClearAllPoints()
+        bountyArrow:SetPoint("TOP", UIParent, "TOP", 0, -96)
         panel:ClearAllPoints()
         panel:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
         if GlobalScalingObjectivesUIDB then
             GlobalScalingObjectivesUIDB.hudPoint   = { "TOPRIGHT", "UIParent", "TOPRIGHT", -220, -530 }
+            GlobalScalingObjectivesUIDB.arrowPoint = { "TOP",      "UIParent", "TOP",      0,    -96  }
             GlobalScalingObjectivesUIDB.panelPoint = { "CENTER",   "UIParent", "CENTER",   0,    0    }
         end
-        PrintMsg("Window positions reset.")
+        PrintMsg("HUD, Arrow and Panel positions reset.")
     end)
 
     local cmdHint = tab5:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    cmdHint:SetPoint("TOPLEFT", 4, -208)
-    cmdHint:SetWidth(396)
+    cmdHint:SetPoint("TOPLEFT", 4, -292)
+    cmdHint:SetWidth(424)
     cmdHint:SetJustifyH("LEFT")
-    cmdHint:SetText("Slash commands: /gsobj (or /gso) | /gsobj config | /gsobj rewards | /gsobj stats | /gsobj hud | /gsobj bounty [1|2|3] | /gsobj reroll | /gsobj sync | /gsobj demo | /gsobj minimap")
+    cmdHint:SetText("Slash commands: /gsobj (or /gso) | /gsobj presets (or bestiary) | /gsobj config | /gsobj affixes [all|none|name] | /gsobj arrow | /gsobj rewards | /gsobj stats | /gsobj hud | /gsobj bounty [1|2|3|preset] | /gsobj demo")
 end
 
 RefreshPanelUI = function()
@@ -977,6 +2454,10 @@ RefreshPanelUI = function()
         end
     end
 
+    if UI.actArrowBtn then
+        FormatToggleBtn(UI.actArrowBtn, "Arrow", GlobalScalingObjectivesUIDB and GlobalScalingObjectivesUIDB.showArrow)
+    end
+
     -- Tab 2 & 3
     FormatToggleBtn(UI.cZone,        "Zone Obj",   c.zone)
     FormatToggleBtn(UI.cBounty,      "Bounties",   c.bounty)
@@ -991,11 +2472,104 @@ RefreshPanelUI = function()
     FormatToggleBtn(UI.cXP,          "QuestXP",    c.xp)
     FormatToggleBtn(UI.cStreak,      "Streak",     c.streak)
 
+    -- Tab 3: Affixes Quick Pool & Tester
+    if UI.afxMasterBtn then
+        FormatToggleBtn(UI.afxMasterBtn, "Affixes", c.bountyAffix)
+    end
+    if UI.afxCountBtn then
+        UI.afxCountBtn:SetText("Count: |cffffd700" .. tostring(c.bountyAffixCnt or 1) .. "|r")
+    end
+    local poolMask = c.affixPoolMask
+    if poolMask == nil then poolMask = 255 end
+    if UI.afxStatusLine then
+        local cntOn = 0
+        for _, def in ipairs(BOUNTY_AFFIXES) do
+            if HasBit(poolMask, def.bit) then cntOn = cntOn + 1 end
+        end
+        UI.afxStatusLine:SetText(string.format("Affixes: %s  |  Per Boss: |cffffd700%d|r  |  Active in Pool: |cff66eeff%d/8|r",
+            c.bountyAffix and "|cff40ff80ON|r" or "|cffff5555OFF|r", c.bountyAffixCnt or 1, cntOn))
+    end
+    if UI.afxPoolLine then
+        if poolMask >= 255 then
+            UI.afxPoolLine:SetText("Pool: |cff40ff80All 8 Affixes Active|r")
+        elseif poolMask <= 0 then
+            UI.afxPoolLine:SetText("Pool: |cffff5555NONE (disabled)|r")
+        else
+            UI.afxPoolLine:SetText("Pool: " .. FormatBountyAffixes(poolMask))
+        end
+    end
+    if UI.afxToggleBtns then
+        for _, def in ipairs(BOUNTY_AFFIXES) do
+            local btn = UI.afxToggleBtns[def.bit]
+            if btn then
+                local isOn = HasBit(poolMask, def.bit)
+                if isOn then
+                    btn:SetText(def.color .. def.name .. "|r: |cff40ff80ON|r")
+                else
+                    btn:SetText("|cff888888" .. def.name .. ": OFF|r")
+                end
+            end
+        end
+    end
+
+    -- Tab 5: Currency Presets & Custom Item Status
+    if UI.rewActiveCurr then
+        local curId = tonumber(c.emblemId) or 0
+        if curId == 0 then
+            UI.rewActiveCurr:SetText("Active: |cff999999None (Off)|r")
+        else
+            UI.rewActiveCurr:SetText("Active: |cff66ccff" .. GetCurrencyNameById(curId) .. "|r |cff888888(" .. tostring(curId) .. ")|r")
+        end
+    end
+    if UI.currPresetBtns then
+        local curId = tonumber(c.emblemId) or 0
+        for pid, btn in pairs(UI.currPresetBtns) do
+            if pid == curId then btn:Disable() else btn:Enable() end
+        end
+    end
+    if UI.rewCustomItemPreview then
+        local cid = tonumber(c.customItemId) or 0
+        if cid <= 0 then
+            UI.rewCustomItemPreview:SetText("|cff888888Disabled (ID 0)|r")
+        else
+            local itemName, itemLink = nil, nil
+            if GetItemInfo then
+                itemName, itemLink = GetItemInfo(cid)
+            end
+            if itemLink then
+                UI.rewCustomItemPreview:SetText(itemLink)
+            elseif itemName then
+                UI.rewCustomItemPreview:SetText("|cffa335ee[" .. itemName .. "]|r")
+            else
+                UI.rewCustomItemPreview:SetText("|cff66eeffItem #" .. tostring(cid) .. "|r")
+            end
+        end
+    end
+    if UI.rewItemModeBtn then
+        if (tonumber(c.customItemMode) or 0) == 1 then
+            UI.rewItemModeBtn:SetText("Mode: |cffffaa33Replace Emblem|r")
+        else
+            UI.rewItemModeBtn:SetText("Mode: |cff40ff80+ Add to Emblem|r")
+        end
+    end
+    if UI.rewItemScopeBtn then
+        local sc = tonumber(c.customItemScope) or 0
+        if sc == 1 then
+            UI.rewItemScopeBtn:SetText("Applies: |cffffaa33Bounties Only|r")
+        elseif sc == 2 then
+            UI.rewItemScopeBtn:SetText("Applies: |cffff6655Dun / Raid / T3|r")
+        elseif sc == 3 then
+            UI.rewItemScopeBtn:SetText("Applies: |cff40ff80Non-Bounty Only|r")
+        else
+            UI.rewItemScopeBtn:SetText("Applies: |cff66eeffAll Objectives|r")
+        end
+    end
+
     for k, eb in pairs(UI.cfgBoxes) do
         SyncEditBoxText(eb, tostring(c[k] or 0))
     end
 
-    -- Tab 4: Stats
+    -- Tab 6: Stats
     UI.statLines[1]:SetText("Active Session Streak: |cffffd700x" .. tostring(st.streak) .. "|r")
     UI.statLines[2]:SetText("Total Objectives Completed: |cff40ff80" .. tostring(st.total) .. "|r")
     UI.statLines[3]:SetText("  Zone Objectives: |cffffffff" .. tostring(st.zones) .. "|r")
@@ -1003,11 +2577,23 @@ RefreshPanelUI = function()
     UI.statLines[5]:SetText("  Dungeon & Raid Objectives: |cffffffff" .. tostring(st.instances) .. "|r")
     UI.statLines[6]:SetText("  Daily Contracts: |cffffffff" .. tostring(st.dailies) .. "|r")
     UI.statLines[7]:SetText("Total Gold Earned: |cffffd700" .. tostring(st.gold) .. "g|r")
-    UI.statLines[8]:SetText("Total Emblems Earned: |cff66ccff" .. tostring(st.emblems) .. "|r  (ItemID " .. tostring(c.emblemId) .. ")")
+    local cExtra = ((tonumber(c.customItemId) or 0) > 0) and ("  |  Custom: |cffa335ee#" .. tostring(c.customItemId) .. "|r") or ""
+    UI.statLines[8]:SetText("Total Currency Earned: |cff66ccff" .. tostring(st.emblems) .. "|r  (" .. GetCurrencyNameById(c.emblemId) .. ")" .. cExtra)
+    local totalPresetsCfg = c.pT1Count + c.pT2Count + c.pT3Count
     UI.statLines[9]:SetText(string.format("Loaded .ini Presets: |cff66eeffT1: %d|r | |cffffaa33T2: %d|r | |cffff5555T3: %d|r  (Total: %d)",
-        c.pT1Count, c.pT2Count, c.pT3Count, c.pT1Count + c.pT2Count + c.pT3Count))
+        c.pT1Count, c.pT2Count, c.pT3Count, totalPresetsCfg))
 
-    -- Tab 5: Options
+    local uDef, tKills = GetBestiaryTotals()
+    local bDenom = math.max(totalPresetsCfg, #OBJ.presets.list)
+    local bPct = (bDenom > 0) and (uDef * 100.0 / bDenom) or 0
+    UI.statLines[10]:SetText(string.format("Bestiary Collection: |cff40ff80%d / %d|r unique defeated (%.1f%%)  |  Total Kills: |cffffd700%d|r",
+        uDef, bDenom, bPct, tKills))
+
+    if activeTab == 2 and RefreshPresetBrowser then
+        RefreshPresetBrowser()
+    end
+
+    -- Tab 7: Options
     if GlobalScalingObjectivesUIDB then
         for _, cb in ipairs(UI.optCBs) do
             cb:SetChecked(GlobalScalingObjectivesUIDB[cb.dbKey] and true or false)
@@ -1036,12 +2622,23 @@ local function InitQuickDropdown(self, level)
                 RefreshTrackerHUD()
             end,
         },
+        {
+            text = (GlobalScalingObjectivesUIDB and GlobalScalingObjectivesUIDB.showArrow) and "Hide Direction Arrow" or "Show Direction Arrow",
+            func = function()
+                GlobalScalingObjectivesUIDB.showArrow = not GlobalScalingObjectivesUIDB.showArrow
+                RefreshBountyArrow()
+                RefreshTrackerHUD()
+                if panel:IsShown() then RefreshPanelUI() end
+            end,
+        },
         { text = "Spawn Random Bounty",                  func = function() SendServerCmd(".gsobj bounty spawn") end },
         { text = "|cff66eeffSpawn Tier 1 (Lieutenant)|r", func = function() SendServerCmd(".gsobj bounty 1") end },
         { text = "|cffffaa33Spawn Tier 2 (Champion)|r",   func = function() SendServerCmd(".gsobj bounty 2") end },
         { text = "|cffff5555Spawn Tier 3 (Nemesis)|r",    func = function() SendServerCmd(".gsobj bounty 3") end },
         { text = "Clear Active Bounty",                  func = function() SendServerCmd(".gsobj bounty clear") end },
         { text = "Reroll Zone Objective",                func = function() SendServerCmd(".gsobj reroll zone") end },
+        { text = "|cff40ff80Preset Browser & Bestiary...|r", func = function() RefreshPanelUI(); SelectTab(2); panel:Show() end },
+        { text = "|cffcc66ffAffix Pool & Tester...|r",       func = function() RefreshPanelUI(); SelectTab(4); panel:Show() end },
         { text = "Reload Community .ini Packs",          func = function() SendServerCmd(".gsobj reload") end },
     }
 
@@ -1055,6 +2652,10 @@ local function InitQuickDropdown(self, level)
 end
 
 UIDropDownMenu_Initialize(quickDropdown, InitQuickDropdown, "MENU")
+
+OpenQuickMenu = function(anchorFrame)
+    ToggleDropDownMenu(1, nil, quickDropdown, anchorFrame or "cursor", 0, 0)
+end
 
 local minimapBtn = CreateFrame("Button", "GSO_MinimapButton", Minimap)
 minimapBtn:SetSize(31, 31)
@@ -1108,7 +2709,9 @@ end)
 minimapBtn:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_LEFT")
     GameTooltip:AddLine("|cff33ccffGlobal Scaling Objectives|r")
-    GameTooltip:AddLine("Streak: |cffffd700x" .. tostring(OBJ.stats.streak) .. "|r  |  Done: " .. tostring(OBJ.stats.total), 1, 1, 1)
+    local uDef, _ = GetBestiaryTotals()
+    local totPre = (OBJ.cfg.pT1Count or 0) + (OBJ.cfg.pT2Count or 0) + (OBJ.cfg.pT3Count or 0)
+    GameTooltip:AddLine(string.format("Streak: |cffffd700x%d|r  |  Done: %d  |  Bestiary: |cff40ff80%d/%d|r", OBJ.stats.streak, OBJ.stats.total, uDef, totPre), 1, 1, 1)
     if OBJ.bounty.active then
         local td = TIER_LABELS[OBJ.bounty.tier] or TIER_LABELS[1]
         GameTooltip:AddLine(string.format("%s[%s]|r %s (%d yd %s)", td.color, td.short, OBJ.bounty.name, OBJ.bounty.dist, OBJ.bounty.dir), 1, 0.9, 0.6)
@@ -1165,6 +2768,8 @@ end)
 
 local function RefreshAllViews()
     RefreshTrackerHUD()
+    RefreshBountyArrow()
+    UpdateSecureTargetMacro()
     if panel:IsShown() then RefreshPanelUI() end
     if UI.blizzPanel and UI.blizzPanel:IsShown() and RefreshBlizzOptionsPanel then RefreshBlizzOptionsPanel() end
 end
@@ -1198,6 +2803,9 @@ local function HandleAddonMessage(msg)
         OBJ.isAdmin             = (tonumber(p[21]) == 1)
         OBJ.cfg.bountyAffix     = (tonumber(p[22]) == 1)
         OBJ.cfg.bountyAffixCnt  = tonumber(p[23]) or 1
+        if p[24] and p[24] ~= "" then
+            OBJ.cfg.affixPoolMask = tonumber(p[24]) or 255
+        end
         RefreshAllViews()
 
     elseif tag == "CFG2" then
@@ -1220,6 +2828,11 @@ local function HandleAddonMessage(msg)
         OBJ.cfg.streakMax      = tonumber(p[18]) or 5
         OBJ.cfg.bountyAffixPct = tonumber(p[19]) or 25
         OBJ.cfg.bountyAffixEmb = tonumber(p[20]) or 1
+        if p[21] and p[21] ~= "" then OBJ.cfg.customItemId     = tonumber(p[21]) or 0 end
+        if p[22] and p[22] ~= "" then OBJ.cfg.customItemCount  = tonumber(p[22]) or 1 end
+        if p[23] and p[23] ~= "" then OBJ.cfg.customItemChance = tonumber(p[23]) or 100 end
+        if p[24] and p[24] ~= "" then OBJ.cfg.customItemMode   = tonumber(p[24]) or 0 end
+        if p[25] and p[25] ~= "" then OBJ.cfg.customItemScope  = tonumber(p[25]) or 0 end
         RefreshAllViews()
 
     elseif tag == "CFG3" then
@@ -1236,6 +2849,17 @@ local function HandleAddonMessage(msg)
         OBJ.cfg.pT1Count   = tonumber(p[12]) or 0
         OBJ.cfg.pT2Count   = tonumber(p[13]) or 0
         OBJ.cfg.pT3Count   = tonumber(p[14]) or 0
+        RefreshAllViews()
+
+    elseif tag == "CFG4" then
+        OBJ.cfg.afxThornRefl  = tonumber(p[2]) or 5
+        OBJ.cfg.afxShadowRefl = tonumber(p[3]) or 5
+        OBJ.cfg.afxStormKb    = tonumber(p[4]) or 20
+        OBJ.cfg.afxFrostSlow  = tonumber(p[5]) or 35
+        OBJ.cfg.afxArcaneMana = tonumber(p[6]) or 100
+        OBJ.cfg.afxTideHeal   = tonumber(p[7]) or 3
+        if p[8] and p[8] ~= "" then OBJ.cfg.afxDispelReapply = tonumber(p[8]) or 0 end
+        if p[9] and p[9] ~= "" then OBJ.cfg.afxStormReapply  = tonumber(p[9]) or 0 end
         RefreshAllViews()
 
     elseif tag == "ZONE" then
@@ -1263,6 +2887,8 @@ local function HandleAddonMessage(msg)
         OBJ.bounty.name        = p[12] or ""
         OBJ.bounty.title       = p[13] or ""
         OBJ.bounty.councilTag  = p[14] or ""
+        OBJ.bounty.bearingDeg  = (p[15] and p[15] ~= "") and tonumber(p[15]) or nil
+        OBJ.bounty.inCombat    = (tonumber(p[16]) == 1)
         RefreshAllViews()
 
     elseif tag == "RADAR" then
@@ -1272,7 +2898,69 @@ local function HandleAddonMessage(msg)
             OBJ.bounty.hpPct       = tonumber(p[4]) or 100
             OBJ.bounty.remSec      = tonumber(p[5]) or 0
             OBJ.bounty.combatGrace = (tonumber(p[6]) == 1)
+            if p[7] and p[7] ~= "" then
+                OBJ.bounty.bearingDeg = tonumber(p[7])
+            end
+            if p[8] and p[8] ~= "" then
+                OBJ.bounty.inCombat = (tonumber(p[8]) == 1)
+            end
+            if p[9] and p[9] ~= "" then
+                OBJ.bounty.name = p[9]
+            end
             RefreshAllViews()
+        end
+
+    elseif tag == "FREEBOUNTY" then
+        if tonumber(p[2]) == 1 then
+            OBJ.freeBounty.active     = true
+            OBJ.freeBounty.tier       = tonumber(p[3]) or 1
+            OBJ.freeBounty.dist       = tonumber(p[4]) or 0
+            OBJ.freeBounty.dir        = p[5] or "-"
+            OBJ.freeBounty.hpPct      = tonumber(p[6]) or 100
+            OBJ.freeBounty.affixMask  = tonumber(p[7]) or 0
+            OBJ.freeBounty.bearingDeg = (p[8] and p[8] ~= "") and tonumber(p[8]) or nil
+            OBJ.freeBounty.inCombat   = (tonumber(p[9]) == 1)
+            OBJ.freeBounty.name       = p[10] or "Wanted Bounty"
+        else
+            OBJ.freeBounty.active = false
+        end
+        RefreshBountyArrow()
+
+    elseif tag == "BESTIARY" then
+        RecordBestiaryKill(p[2] or "", tonumber(p[3]) or 1, p[4] or "")
+        if panel:IsShown() then RefreshPanelUI() end
+
+    elseif tag == "PRESETS" then
+        local sub = p[2]
+        if sub == "START" then
+            OBJ.presets.loading     = true
+            OBJ.presets.loaded      = false
+            OBJ.presets.expectedCnt = tonumber(p[3]) or 0
+            OBJ.presets.list        = {}
+            OBJ.presets.offset      = 0
+            if RefreshPresetBrowser and panel:IsShown() and activeTab == 2 then RefreshPresetBrowser() end
+        elseif sub == "ADD" and p[3] and p[3] ~= "" then
+            for _, entryStr in ipairs({ strsplit(";", p[3]) }) do
+                if entryStr and entryStr ~= "" then
+                    local id, name, tierS, kindS, cntS = strsplit("~", entryStr)
+                    if id and id ~= "" then
+                        local nm = (name and name ~= "") and name or id
+                        table.insert(OBJ.presets.list, {
+                            id        = id,
+                            name      = nm,
+                            tier      = tonumber(tierS) or 1,
+                            kind      = kindS or "S",
+                            count     = tonumber(cntS) or 0,
+                            searchKey = string.lower(id .. " " .. nm),
+                        })
+                    end
+                end
+            end
+            if RefreshPresetBrowser and panel:IsShown() and activeTab == 2 then RefreshPresetBrowser() end
+        elseif sub == "END" then
+            OBJ.presets.loading = false
+            OBJ.presets.loaded  = true
+            if RefreshPresetBrowser and panel:IsShown() and activeTab == 2 then RefreshPresetBrowser() end
         end
 
     elseif tag == "INST" then
@@ -1311,7 +2999,7 @@ local function HandleAddonMessage(msg)
         RefreshAllViews()
 
     elseif tag == "COMPLETE" then
-        ShowCompletionToast(p[2], p[3], tonumber(p[4]) or 0, tonumber(p[5]) or 0, tonumber(p[6]) or 0, tonumber(p[7]) or 0)
+        ShowCompletionToast(p[2], p[3], tonumber(p[4]) or 0, tonumber(p[5]) or 0, tonumber(p[6]) or 0, tonumber(p[7]) or 0, tonumber(p[8]) or 0, p[9] or "")
     end
 end
 
@@ -1320,6 +3008,8 @@ eventFrame:RegisterEvent("ADDON_LOADED")
 eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 eventFrame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 eventFrame:RegisterEvent("CHAT_MSG_ADDON")
+eventFrame:RegisterEvent("PLAYER_REGEN_DISABLED")
+eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
 
 local pendingSyncAt = 0
 
@@ -1328,11 +3018,17 @@ local function InitSavedVariables()
     for k, v in pairs(DEFAULT_DB) do
         if GlobalScalingObjectivesUIDB[k] == nil then GlobalScalingObjectivesUIDB[k] = v end
     end
+    if type(GlobalScalingObjectivesUIDB.bestiary) ~= "table" then GlobalScalingObjectivesUIDB.bestiary = {} end
 
     if type(GlobalScalingObjectivesUIDB.hudPoint) == "table" then
         local hp = GlobalScalingObjectivesUIDB.hudPoint
         trackerHUD:ClearAllPoints()
         trackerHUD:SetPoint(hp[1] or "TOPRIGHT", UIParent, hp[3] or "TOPRIGHT", hp[4] or -220, hp[5] or -530)
+    end
+    if type(GlobalScalingObjectivesUIDB.arrowPoint) == "table" then
+        local ap = GlobalScalingObjectivesUIDB.arrowPoint
+        bountyArrow:ClearAllPoints()
+        bountyArrow:SetPoint(ap[1] or "TOP", UIParent, ap[3] or "TOP", ap[4] or 0, ap[5] or -96)
     end
     if type(GlobalScalingObjectivesUIDB.panelPoint) == "table" then
         local pp = GlobalScalingObjectivesUIDB.panelPoint
@@ -1343,6 +3039,7 @@ local function InitSavedVariables()
     UpdateMinimapPosition()
     if GlobalScalingObjectivesUIDB.showMinimap then minimapBtn:Show() else minimapBtn:Hide() end
     RefreshTrackerHUD()
+    RefreshBountyArrow()
 end
 
 eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2)
@@ -1355,6 +3052,13 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2)
         pendingSyncAt = GetTime() + 1.3
     elseif event == "CHAT_MSG_ADDON" and arg1 == ADDON_PREFIX then
         HandleAddonMessage(arg2)
+    elseif event == "PLAYER_REGEN_DISABLED" then
+        RefreshBountyArrow()
+    elseif event == "PLAYER_REGEN_ENABLED" then
+        if pendingTargetMacro ~= nil then
+            UpdateSecureTargetMacro()
+        end
+        RefreshBountyArrow()
     end
 end)
 
@@ -1381,7 +3085,7 @@ do
 
     local bpTitle = blizzPanel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
     bpTitle:SetPoint("TOPLEFT", 16, -16)
-    bpTitle:SetText("|cff33ccffGlobal Scaling Objectives UI|r  |cff888888v2.1.0|r")
+    bpTitle:SetText("|cff33ccffGlobal Scaling Objectives UI|r  |cff888888v2.3.0|r")
 
     local bpSub = blizzPanel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
     bpSub:SetPoint("TOPLEFT", bpTitle, "BOTTOMLEFT", 0, -6)
@@ -1418,6 +3122,10 @@ do
     local bpDefs = {
         { label = "Show Floating Objectives Tracker HUD",             dbKey = "showHUD", isHUD = true },
         { label = "Lock Floating Tracker HUD position",               dbKey = "lockHUD" },
+        { label = "Show Bounty Direction Arrow (cold-to-hot)",        dbKey = "showArrow", isArrow = true },
+        { label = "Auto-hide Direction Arrow during combat",          dbKey = "hideArrowInCombat", isArrow = true },
+        { label = "Track nearby free world bounties when idle",       dbKey = "trackFreeBounties", isArrow = true },
+        { label = "Lock Direction Arrow position",                    dbKey = "lockArrow" },
         { label = "Highlight exact Wanted Bounty GUID on tooltips",   dbKey = "showUnitTooltip" },
         { label = "Show Objective Complete celebration toasts",       dbKey = "showToasts" },
         { label = "Play sound on objective completion",               dbKey = "playSounds" },
@@ -1439,14 +3147,15 @@ do
                 if val then GSO_MinimapButton:Show() else GSO_MinimapButton:Hide() end
             end
             if def.isHUD then RefreshTrackerHUD() end
+            if def.isArrow then RefreshBountyArrow(); RefreshTrackerHUD() end
             if panel:IsShown() then RefreshPanelUI() end
         end)
         UI.bpCheckboxes[idx] = cb
     end
 
     local bpDemoBtn = CreateFrame("Button", nil, blizzPanel, "UIPanelButtonTemplate")
-    bpDemoBtn:SetSize(165, 22)
-    bpDemoBtn:SetPoint("TOPLEFT", bpOptHdr, "BOTTOMLEFT", 0, -138)
+    bpDemoBtn:SetSize(172, 22)
+    bpDemoBtn:SetPoint("TOPLEFT", bpOptHdr, "BOTTOMLEFT", 0, -224)
     bpDemoBtn:SetText("Preview Tracker & Toast")
     bpDemoBtn:SetScript("OnClick", function() UI.btnDemo:Click() end)
 
@@ -1486,16 +3195,30 @@ SlashCmdList["GSOUI"] = function(msg)
 
     if cmd == "" or cmd == "ui" then
         if panel:IsShown() then panel:Hide() else RefreshPanelUI(); SelectTab(activeTab); panel:Show() end
-    elseif cmd == "config" or cmd == "set" then
+    elseif cmd == "presets" or cmd == "preset" or cmd == "bestiary" or cmd == "browse" then
         SelectTab(2); panel:Show()
-    elseif cmd == "rewards" then
+    elseif cmd == "config" or cmd == "set" then
         SelectTab(3); panel:Show()
+    elseif cmd == "affix" or cmd == "affixes" then
+        if arg and arg ~= "" then
+            SendServerCmd(".gsobj set affixpool " .. arg)
+        else
+            SelectTab(4); panel:Show()
+        end
+    elseif cmd == "rewards" then
+        SelectTab(5); panel:Show()
     elseif cmd == "stats" or cmd == "packs" then
-        SelectTab(4); panel:Show()
+        SelectTab(6); panel:Show()
     elseif cmd == "hud" then
         GlobalScalingObjectivesUIDB.showHUD = not GlobalScalingObjectivesUIDB.showHUD
         RefreshTrackerHUD()
         PrintMsg("Floating Objectives Tracker " .. (GlobalScalingObjectivesUIDB.showHUD and "shown." or "hidden."))
+    elseif cmd == "arrow" then
+        GlobalScalingObjectivesUIDB.showArrow = not GlobalScalingObjectivesUIDB.showArrow
+        RefreshBountyArrow()
+        RefreshTrackerHUD()
+        if panel:IsShown() then RefreshPanelUI() end
+        PrintMsg("Bounty Direction Arrow " .. (GlobalScalingObjectivesUIDB.showArrow and "shown." or "hidden."))
     elseif cmd == "bounty" then
         if arg and arg ~= "" then SendServerCmd(".gsobj bounty " .. arg) else SendServerCmd(".gsobj bounty spawn") end
     elseif cmd == "reroll" then
@@ -1510,6 +3233,6 @@ SlashCmdList["GSOUI"] = function(msg)
         GlobalScalingObjectivesUIDB.showMinimap = not GlobalScalingObjectivesUIDB.showMinimap
         if GlobalScalingObjectivesUIDB.showMinimap then minimapBtn:Show() else minimapBtn:Hide() end
     else
-        PrintMsg("Commands: /gsobj | /gsobj config | /gsobj rewards | /gsobj stats | /gsobj hud | /gsobj bounty [1|2|3|name] | /gsobj reroll | /gsobj reload | /gsobj sync | /gsobj demo | /gsobj minimap")
+        PrintMsg("Commands: /gsobj | /gsobj presets (bestiary) | /gsobj config | /gsobj affixes [all|none|name] | /gsobj arrow | /gsobj rewards | /gsobj stats | /gsobj hud | /gsobj bounty [1|2|3|name] | /gsobj reroll | /gsobj reload | /gsobj sync | /gsobj demo | /gsobj minimap")
     end
 end

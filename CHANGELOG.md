@@ -4,6 +4,67 @@ All notable changes to **`mod-global-scaling-objectives`** are documented in thi
 
 ---
 
+## [v2.3.0] - 2027-01-01 — Interactive Preset Browser & Bestiary, VMAP Anti-Clipping Spawner, Smart Arrow & Configurable Dispel Reapply
+
+### Added
+- **Interactive `.ini` Preset Browser & Client-Side Bestiary (`/gsobj` Tab 2 — `Presets` / `/gsobj presets` / `/gsobj bestiary`):**
+  - On-demand, gently paced server catalog streaming (`SendAddonPresetCatalog` via `.gsobj bounty presets`, `<= 215` bytes/packet in bursts of 12 every `80 ms` — zero login overhead or chat disconnect risk).
+  - Real-time search bar (matches Display Name or `Section_ID`), **Tier** filters (`All` / `T1` / `T2` / `T3`), **Encounter Type** filters (`All Types` / `Solo` / `Council` / `Army`), and **Bestiary Status** filters (`All` / `Unkilled` / `Defeated`).
+  - Mouse-wheel scrollable list with 1-click **`Spawn`** per row, **`Rnd Match`** (spawns a random encounter from your current filter), **`Clear Boss`**, and detailed hover tooltips (exact Preset ID, encounter composition, kill count & last kill date).
+  - **Persistent Bestiary (`GlobalScalingObjectivesUIDB.bestiary` — Zero SQL):** Server emits `BESTIARY|<PresetId>|<Tier>|<Name>` on bounty defeat, tracking unique presets defeated (`X / Total %`) and total kills across the **Presets** tab, **Stats** tab (with `Shift-Click: Reset Bestiary`), and Minimap tooltip.
+- **VMAP Anti-Clipping Ground & Formation Spawner (`EvaluateOpenSpawnSpot` & `ComputeSafeFormationPos`):**
+  - Upgrades `ComputeSafeGroundSpawnPos()` to score up to 14 shuffled hostile anchors (plus 5 radial offsets) or 12 fan-angle fallbacks using **360° 8-ray VMAP line-of-sight clearance** (waist + head height), terrain slope validation (`ΔZ <= 2.2 yd`), underwater exclusion, outdoor preference, and **overhead bridge/arch/tree-canopy obstruction detection** (`HasOverheadObstruction`) — preventing bosses from spawning embedded inside stone bridges, pillars, or steep walls.
+  - Adds `ComputeSafeFormationPos()` for every **Council partner** and **Escort** slot, checking VMAP ray clearance from the formation center and automatically pulling blocked slots inward (`72% → 48% → 25%`) or nudging angles (`±20°`) so squads never clip into walls or decor.
+- **Smart Direction Arrow for Multi-Boss Councils & Nearby Free World Bounties:**
+  - **Closest Council Member Tracking:** On every 1-second radar tick, multi-boss councils dynamically track the **closest living** council boss (updating distance, exact bearing, and displayed boss name live).
+  - **Nearby Free World Bounty Radar (`FREEBOUNTY`):** When you have no active personal bounty, the server detects the nearest living active bounty on your map (e.g. spawned by a party member or world event) and guides your Cold-to-Hot Direction Arrow to it with a cyan `[Nearby T#]` badge (toggleable in **Options** & **Interface → AddOns** via `Track nearby free world bounties with Arrow when idle`).
+- **Configurable Dispel & Stormcaller Buff Re-Application Delays:**
+  - Added `GlobalScalingObjectives.Bounty.Affixes.DispelReapplyDelayMs` (default `20000` ms, range `0–120000`, `.gsobj set dispelreapply <ms>`) controlling the counterplay window before dispelled *Thorns*, *Frost Armor*, or *Water Shield* re-apply (`0` = never re-apply for the rest of combat).
+  - Widened `Bounty.Affixes.Stormcaller.ReapplyDelayMs` to `0–120000` ms (`0` = never re-apply *Lightning Shield* after discharge/dispel), added live **`Dispel Re(ms)`** and **`Storm Re(ms)`** inputs to the **Affixes** tab (`CFG4`), and reset all reapply timers cleanly when leaving combat.
+- **Overhauled `Rewards` Tab (Full Readable Labels, All WotLK + TBC Currency Presets & Custom Item Reward System):**
+  - Replaced abbreviated labels with a full-name 3-column table (`Tier 1 Bounty (Lieutenant)`, `Tier 2 Bounty (Champion)`, `Tier 3 Bounty (Nemesis)`, `Zone Objective`, `Dungeon Objective`, `Raid Objective`, `Daily Contract`) and full multiplier names (`Affix Bonus (%)`, `2-Affix Extra Tokens`, `Streak Bonus (%)`, `Max Streak Stacks`).
+  - Added 1-click currency preset buttons for **all 5 WotLK Emblems** (*Heroism `40752`*, *Valor `40753`*, *Conquest `45624`*, *Triumph `47241`*, *Frost `49426`*), **TBC Badge of Justice (`29434`)**, and **None (`0`)**, highlighting the currently active currency.
+  - Replaced the standalone `Emblem ID` field with a **Custom Item Reward** panel (`Rewards.CustomItem.Id`, `Count` where `0` matches each objective's token count, `ChancePct`, `Mode`: **+ Add to Emblem** vs **Replace Emblem**, and `Scope`: **All Objectives** / **Bounties Only** / **Dun / Raid / T3**), live item link preview (`GetItemInfo`), `.gsobj set itemid/itemcount/itemchance/itemmode/itemscope` RAM commands, and completion toast integration.
+- **Multiple Brand-New Community `.ini` Packs. (500+ Playable Presets Across 100+ `.ini` Files!)**
+  - `scarlet_monastery_and_argent_crusade.ini` — Scarlet Onslaught Crusade Army (30 infantry), Argent Tournament Champions Trio, Monastery Cathedral Twins (*SharedHealth*), & Scarlet Inquisition Patrol.
+  - `zulaman_and_zandalari_loa_empire.ini` — Zandalari Golden Armada Army (30 trolls), Zul'Aman Four-Loa Avatars Council (4 bosses), Zul'Farrak Sandfury Executioners Duo (*SharedHealth*), Jin'do Hexxer Coven, & Amani Warbear Scout.
+  - `blackwing_and_dragonflight_sanctums.ini` — Blackwing Chromatic Army (30 drakonids/whelps), Five Dragonflights Sanctum Council (5 bosses!), Obsidian Twilight Twins (*SharedHealth*), Ruby Sanctum Flame Wardens Duo, & Wyrmrest Rogue Drake Patrol.
+  - `silithus_and_nerubian_underempire.ini` — Azjol-Nerub Underground Swarm Army (32 nerubians), Ahn'Qiraj Royal Bug Trio (*SharedHealth* — Kri, Yauj, Vem), Old Kingdom Faceless Stalkers Duo, & Silithid Hive-Guard Patrol.
+  - `mechagon_and_goblin_cartel_mayhem.ini` — Venture Co. Shredder Syndicate Army (30 mechs/sappers), Ulduar Mimiron Prototype Council (3 mechs), Siegecrafter Blackfuse Duo (*SharedHealth*), & Venture Co. Shredder Foreman.
+- And more.
+
+---
+
+## [v2.2.0] - 2027-01-01 — 8 Revamped Bounty Affixes, Thematic `.ini` Affixes, Direction Arrow & Affixes UI Tab
+
+### Added
+- **2 Brand-New Champion Affixes (8 Total) & Complete Mechanical Overhaul:**
+  - **Arcanebound** (`Aura = 45512`): Periodic 20 yd *Arcane Explosion* applying *Mind Warp* (`+100%` spell mana cost for `5s`), punishing careless spam-casting.
+  - **Tidecaller** (`Aura = 52127` *Water Shield*): Periodically summons a killable **Healing Tide Totem** (`10%` of boss MaxHP, rooted, `15s` duration, `20s` cooldown) that heals strictly the boss's spawn group (boss, council partners, and escorts — never itself or wild mobs) for `3%` MaxHP every `3s` until destroyed.
+  - **Stormcaller** (Reworked): Uses level-scaled *Lightning Shield* (`324..49281`) with `9` charges; reaching `0` charges triggers a **Thunderstorm** discharge (`8%` MaxHP Nature AoE + `20 yd` knockback, tunable down to `0` to disable), then re-applies after `8s`.
+  - **Thornguard** (Reworked): Uses level-scaled *Thorns* (`467..53307`), `-10%` damage taken, and `5%` physical melee reflect (capped at `5%` attacker MaxHP, recursion-guarded) — dispelling *Thorns* suspends its effect for a `20s` counterplay window before re-application.
+  - **Shadowveil** (Reworked): Periodic `3.5s` *Shadow Shroud* (`-35%` damage taken + `5%` magic spell reflect, capped at `5%` attacker MaxHP) paired with a *Shadow Lash* tank strike.
+  - **Venomous** (Reworked): Stackable cleansable *Deadly Poison* DoT (`2818`, up to `5` stacks, `1.5%` MaxHP/stack/tick), `-12%` melee attacker damage, and tank *Expose Armor* (`-20%` armor for `8s`).
+  - **Flamebound & Frostborn** (Reworked): *Flamebound* adds a `6s` *Ignite* burn DoT (`3%` MaxHP/2s) after each Fire Nova; *Frostborn* applies a `-35%` cast-speed slow (`5s`) on each Frost Nova.
+  - **Automatic Buff Re-Application & Clean Combat Logging:** Dispellable/charge affix auras (*Thorns*, *Frost Armor*, *Water Shield*, *Lightning Shield*) automatically re-apply after their counterplay delay (`20s`, or `8s` for *Stormcaller*), and all custom affix damage emits native 3.3.5a `SMSG_SPELLNONMELEEDAMAGELOG` packets so Recount, Skada, and Details display exact spell names and overkill.
+- **36 Live-Tunable Affix Config Keys & Thematic `.ini` `Affixes =` Pools:**
+  - Added 36 fine-grained `GlobalScalingObjectives.Bounty.Affixes.<Affix>.*` settings in `mod_global_scaling_objectives.conf.dist` and live RAM tuning via `.gsobj set <key> <val>` plus `.gsobj set affixpool <all|none|list>`.
+  - Added optional `Bounty.BossDispelImmune` (`0` = dispellable default, `1` = immune to offensive dispels on `Rank >= 3`; Mage *Spellsteal* is always blocked on `Rank >= 3`).
+  - Added per-preset `.ini` key `Affixes = <list>` (always intersected with the server's global `Bounty.Affixes.Pool`) and auto-level-scaling for `.ini` `Aura = 467` (*Thorns*) and `Aura = 324` (*Lightning Shield*).
+- **Major Companion Addon Upgrade (`GlobalScalingObjectivesUI` v2.2.0):**
+  - **Movable Cold-to-Hot Bounty Direction Arrow (`/gsobj arrow`):** Smooth 60 FPS native rotating 2D arrow (`GetPlayerFacing()` + exact 1-second server bearing `0–359°`) shifting from Cold Blue (`>=180 yd`) → Cyan → Green → Yellow → Orange → Pulsing Hot Red (`<=10 yd`), automatically hiding in combat (`hideArrowInCombat`). Supports direct mouse shortcuts: `Shift + Left-Click` (Main Panel), `Shift + Right-Click` (Tracker HUD), `Ctrl + Right-Click` / `Middle-Click` (Quick Menu), `Right-Click` (Hide), and `Left-Drag` (Move).
+  - **Dedicated 6th Tab — `Affixes` Quick Pool & Live Tester (`/gsobj affixes`):** 1-click ON/OFF toggles and `Solo` force-test buttons for all 8 affixes with detailed mechanic hover tooltips, full `Spawn T1 / T2 / T3 / Rnd / Clear Boss` test bar, archetype presets (`Anti-Melee`, `Anti-Caster`, `Elements`, `New 4 Only`), and 6 live RAM tuning fields synced via `CFG1` & `CFG4`.
+  - **HUD Secure `Target` & `Arrow` Buttons + Direct Preset Spawner:** Click `Target` on the Tracker HUD to target your active bounty (`/target <Name>`), or spawn any `.ini` preset by ID/name directly from the **Active** tab.
+- **Upgraded All 75 Existing `.ini` Packs + 5 Brand-New Thematic Packs (380+ Playable Presets):**
+  - Upgraded auras (`52127`, `45512`, `324`) across 62 bosses and 33 inline partners and added thematic `Affixes =` pools to 263 lead encounters (keeping 97 chaotic/multi-theme encounters full-random).
+  - Added **5 new community `.ini` packs** (**24 new encounters**, **47 new sections**): `affix_showcase_trials.ini`, `abyssal_tides_and_sunken_citadels.ini`, `arcane_leyline_and_dalaran_anomalies.ini`, `thunder_peaks_and_tempest_lords.ini`, and `plagueworks_and_emerald_nightmare.ini`.
+
+### Fixed
+- **Aura Rank Consistency at Spawn:** Resolved `bossAuraLvl` using `boss->GetLevel()` rather than player level so *Thorns* and *Lightning Shield* ranks on spawned Skull/Champion bosses always match combat tick checks.
+- **Portable Combat Log Packet (`DealLoggedAffixDamage`):** Replaced `Unit::SendSpellNonMeleeDamageLog` overload calls with direct `SMSG_SPELLNONMELEEDAMAGELOG` packet construction to avoid C2665 signature mismatches across AzerothCore commits.
+
+---
+
 ## [v2.1.1] - 2027-01-01 — Boss CC Immunity, Council Spell Pacing, Playerbot Pool Fix & 300+ Bounty Packs
 
 ### Added

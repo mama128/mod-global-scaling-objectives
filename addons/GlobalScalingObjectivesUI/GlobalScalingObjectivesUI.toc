@@ -1,8 +1,8 @@
 ## Interface: 30300
 ## Title: Global Scaling Objectives UI
-## Notes: Companion UI for mod-global-scaling-objectives v2.1.0: 3-Tier TempSummon Nemesis Bounties, Multi-Boss Councils (SharedHealth), double-ring escorts, countdown timers, community .ini packs, Zone/Instance Objectives, Daily Contracts, Streak stats & live RAM tuning.
+## Notes: Companion UI for mod-global-scaling-objectives v2.2.0: 3-Tier TempSummon Nemesis Bounties, 8 Revamped Champion Affixes with Quick Pool & Live Tester, Cold-to-Hot Direction Arrow, Multi-Boss Councils (SharedHealth), Army Battles, 380+ .ini packs, Zone/Instance Objectives, Daily Contracts & Streak Rewards.
 ## Author: mama128
-## Version: 2.1.0
+## Version: 2.3.0
 ## SavedVariables: GlobalScalingObjectivesUIDB
 
 GlobalScalingObjectivesUI.lua

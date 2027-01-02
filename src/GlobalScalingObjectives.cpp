@@ -10,6 +10,7 @@
 #include "SpellDefines.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
+#include "SpellAuras.h"
 #include "Log.h"
 #include "Map.h"
 #include "Group.h"
@@ -219,6 +220,68 @@ namespace
             unit->SetFaction(factionId);
     }
 
+    template <typename M, typename = void>
+    struct HasMapIsUnderWater4 : std::false_type {};
+    template <typename M>
+    struct HasMapIsUnderWater4<M, std::void_t<decltype(std::declval<M const*>()->IsUnderWater(uint32(0), 0.0f, 0.0f, 0.0f))>> : std::true_type {};
+
+    template <typename M, typename = void>
+    struct HasMapIsUnderWater3 : std::false_type {};
+    template <typename M>
+    struct HasMapIsUnderWater3<M, std::void_t<decltype(std::declval<M const*>()->IsUnderWater(0.0f, 0.0f, 0.0f))>> : std::true_type {};
+
+    template <typename M>
+    bool IsUnderWaterSafe(M const* map, uint32 phase, float x, float y, float z)
+    {
+        if (!map)
+            return false;
+        if constexpr (HasMapIsUnderWater4<M>::value)
+            return map->IsUnderWater(phase, x, y, z);
+        else if constexpr (HasMapIsUnderWater3<M>::value)
+            return map->IsUnderWater(x, y, z);
+        else
+            return false;
+    }
+
+    template <typename M, typename = void>
+    struct HasMapIsOutdoors4 : std::false_type {};
+    template <typename M>
+    struct HasMapIsOutdoors4<M, std::void_t<decltype(std::declval<M const*>()->IsOutdoors(uint32(0), 0.0f, 0.0f, 0.0f))>> : std::true_type {};
+
+    template <typename M, typename = void>
+    struct HasMapIsOutdoors3 : std::false_type {};
+    template <typename M>
+    struct HasMapIsOutdoors3<M, std::void_t<decltype(std::declval<M const*>()->IsOutdoors(0.0f, 0.0f, 0.0f))>> : std::true_type {};
+
+    template <typename M>
+    bool IsOutdoorsSafe(M const* map, uint32 phase, float x, float y, float z)
+    {
+        if (!map)
+            return true;
+        if constexpr (HasMapIsOutdoors4<M>::value)
+            return map->IsOutdoors(phase, x, y, z);
+        else if constexpr (HasMapIsOutdoors3<M>::value)
+            return map->IsOutdoors(x, y, z);
+        else
+            return true;
+    }
+
+    template <typename M, typename = void>
+    struct HasMapIsInLineOfSight7 : std::false_type {};
+    template <typename M>
+    struct HasMapIsInLineOfSight7<M, std::void_t<decltype(std::declval<M const*>()->isInLineOfSight(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, uint32(0)))>> : std::true_type {};
+
+    template <typename M>
+    bool IsInLineOfSightSafe(M const* map, uint32 phase, float x1, float y1, float z1, float x2, float y2, float z2)
+    {
+        if (!map)
+            return true;
+        if constexpr (HasMapIsInLineOfSight7<M>::value)
+            return map->isInLineOfSight(x1, y1, z1, x2, y2, z2, phase);
+        else
+            return true;
+    }
+
     uint64 GetSteadyNowMs()
     {
         return static_cast<uint64>(
@@ -411,6 +474,19 @@ namespace
         return true;
     }
 
+    // Exact world bearing in WoW orientation degrees [0..359]:
+    // 0 = North (+X), 90 = West (+Y), 180 = South (-X), 270 = East (-Y) -> matches client GetPlayerFacing()!
+    uint32 ComputeBearingDeg(float px, float py, float tx, float ty)
+    {
+        float dx = tx - px;
+        float dy = ty - py;
+        float deg = std::atan2(dy, dx) * (180.0f / 3.14159265f);
+        if (deg < 0.0f)
+            deg += 360.0f;
+        uint32 d = static_cast<uint32>(std::round(deg)) % 360u;
+        return d;
+    }
+
     char const* ComputeCompassDir(float px, float py, float tx, float ty)
     {
         // WoW coordinates: +X = North, -X = South, +Y = West, -Y = East
@@ -528,15 +604,17 @@ namespace ObjConfig
     enum BountyAffixBit : uint8
     {
         BAFX_NONE        = 0,
-        BAFX_FLAMEBOUND  = 1 << 0, // 1  - Aura 46231 (Fire)
-        BAFX_FROSTBORN   = 1 << 1, // 2  - Aura 12544 (Frost Armor)
-        BAFX_THORNGUARD  = 1 << 2, // 4  - Aura 467 (Thorns)
-        BAFX_STORMCALLER = 1 << 3, // 8  - Aura 23511 (Charged)
-        BAFX_SHADOWVEIL  = 1 << 4, // 16 - Aura 16567 (Shadowform)
-        BAFX_VENOMOUS    = 1 << 5  // 32 - Aura 22577 (Toxic Green)
+        BAFX_FLAMEBOUND  = 1 << 0, // 1   - Aura 46231 (Fire) + Ignite Burn DoT
+        BAFX_FROSTBORN   = 1 << 1, // 2   - Aura 12544 (Frost Armor) + Frost Nova Cast-Speed Slow
+        BAFX_THORNGUARD  = 1 << 2, // 4   - Level-scaled Thorns (467..53307) + Physical Reflect
+        BAFX_STORMCALLER = 1 << 3, // 8   - Level-scaled Lightning Shield (9 charges) + Thunderstorm Knockback
+        BAFX_SHADOWVEIL  = 1 << 4, // 16  - Aura 16567 (Shadowform) + Shroud Damage Red & Spell Reflect
+        BAFX_VENOMOUS    = 1 << 5, // 32  - Aura 22577 (Toxic) + Stackable Poison DoT & Tank Armor Shred
+        BAFX_ARCANEBOUND = 1 << 6, // 64  - Aura 45512 (Arcane) + Arcane Explosion (+100% Mana Cost)
+        BAFX_TIDECALLER  = 1 << 7  // 128 - Aura 52127 (Water Shield) + Healing Tide Totem (Spawn Group Heal)
     };
 
-    constexpr uint8 BAFX_ALL_MASK = 0x3Fu;
+    constexpr uint8 BAFX_ALL_MASK = 0xFFu;
 
     enum DailyKind : uint8
     {
@@ -607,6 +685,7 @@ namespace ObjConfig
         int8 NeutralOverride = -1;  // -1=Use global config, 0=Hostile, 1=Neutral
 
         uint32 AuraSpellId = 0;
+        uint8 AffixMask = 0; // Optional thematic affix pool override from .ini (0 = use global random pool)
         uint32 WeatherType = 0;
         float WeatherGrade = 0.0f;
         uint32 CameraShake = 0;
@@ -663,6 +742,8 @@ namespace ObjConfig
         uint64 ExpireMs = 0; // 0 = unlimited
         uint32 LastDist = 0;
         std::string LastDir = "-";
+        uint32 LastBearingDeg = 0;
+        bool LastInCombat = false;
         uint32 LastHpPct = 100;
         uint32 LastRemSec = 0;
         bool InCombatGrace = false;
@@ -682,7 +763,16 @@ namespace ObjConfig
         uint8 AffixMask = 0;
         uint64 ExpireMs = 0;
         uint64 NextPulseMs = 0;
+        uint64 NextDotTickMs = 0;
+        uint64 NextShadowShroudMs = 0;
         uint64 ShadowShroudUntilMs = 0;
+        uint64 NextThornsReapplyMs = 0;
+        uint64 NextFrostReapplyMs = 0;
+        uint64 NextTideShieldReapplyMs = 0;
+        bool StormShieldApplied = false;
+        uint64 NextStormReapplyMs = 0;
+        uint64 NextTideTotemMs = 0;
+        ObjectGuid TideTotemGuid;
         bool Phase50Triggered = false;
         uint32 OriginalDisplayId = 0;
 
@@ -716,6 +806,7 @@ namespace ObjConfig
         uint8 Tier = 2;
         uint8 AffixMask = 0;
         uint64 NextCouncilSpellMs = 0;
+        std::string PresetId;
         std::string DisplayName;
         std::vector<ObjectGuid> BossGuids;
         std::vector<ObjectGuid> EscortGuids;
@@ -780,6 +871,7 @@ namespace ObjConfig
         uint64 DailyDaySeed = 0;
         uint32 DailyRerollNonce = 0;
         uint64 NextAutoSpawnMs = 0;
+        bool LastFreeBountyActive = false;
         std::unordered_set<uint32> CompletedInstanceIds;
 
         // Session stats
@@ -854,6 +946,59 @@ namespace ObjConfig
     uint32 BountyAffixRewardBonusPct = 25;
     uint32 BountyAffixBonusEmblems = 1;
 
+    // Fine-grained configurable parameters for all 8 Bounty Affixes
+    uint32 AffixDispelReapplyDelayMs         = 20000; // 0 = never reapply dispelled Thorns/Frost Armor/Water Shield
+
+    uint32 AffixThornguardDamageRedPct       = 10;
+    uint32 AffixThornguardReflectPct         = 5;
+    uint32 AffixThornguardReflectCapPctHP    = 5;
+
+    uint32 AffixShadowveilDurationMs         = 3500;
+    uint32 AffixShadowveilCooldownMs         = 7000;
+    uint32 AffixShadowveilDamageRedPct       = 35;
+    uint32 AffixShadowveilSpellReflectPct    = 5;
+    uint32 AffixShadowveilReflectCapPctHP    = 5;
+    float  AffixShadowveilLashPctHP          = 5.0f;
+
+    float  AffixFrostbornPulsePctHP          = 5.0f;
+    uint32 AffixFrostbornCastSlowPct         = 35;
+    uint32 AffixFrostbornCastSlowDurationMs  = 5000;
+
+    uint32 AffixStormcallerCharges           = 9;
+    float  AffixStormcallerDischargePctHP    = 8.0f;
+    float  AffixStormcallerDischargeRadius   = 20.0f;
+    float  AffixStormcallerKnockbackYards    = 20.0f;
+    uint32 AffixStormcallerReapplyDelayMs    = 8000;
+
+    float  AffixVenomousSplashPctHP          = 3.0f;
+    float  AffixVenomousPoisonPctPerStack    = 1.5f;
+    uint32 AffixVenomousMaxStacks            = 5;
+    uint32 AffixVenomousPoisonDurationMs     = 10000;
+    uint32 AffixVenomousArmorRedPct          = 20;
+    uint32 AffixVenomousArmorRedDurationMs   = 8000;
+
+    float  AffixFlameboundNovaPctHP          = 6.0f;
+    float  AffixFlameboundBurnPctPerTick     = 3.0f;
+    uint32 AffixFlameboundBurnDurationMs     = 6000;
+
+    float  AffixArcaneboundExplosionPctHP    = 5.0f;
+    float  AffixArcaneboundExplosionRadius   = 20.0f;
+    uint32 AffixArcaneboundManaCostPct       = 100;
+    uint32 AffixArcaneboundManaCostDurationMs = 5000;
+
+    uint32 AffixTidecallerTotemCooldownMs    = 20000;
+    uint32 AffixTidecallerTotemDurationMs    = 15000;
+    uint32 AffixTidecallerTotemHpPct         = 10;
+    uint32 AffixTidecallerPulseIntervalMs    = 3000;
+    float  AffixTidecallerHealPct            = 3.0f;
+    float  AffixTidecallerHealRadius         = 40.0f;
+
+    struct TimedDotState
+    {
+        uint64 ExpireMs = 0;
+        uint8 Stacks = 1;
+    };
+
     // Instance & Daily goals
     uint32 DungeonTrashCount = 20;
     uint32 DungeonBossCount = 2;
@@ -862,6 +1007,11 @@ namespace ObjConfig
 
     // Rewards
     uint32 EmblemItemId = 49426;
+    uint32 CustomRewardItemId = 0;         // Optional custom item reward (0 = disabled)
+    uint32 CustomRewardItemCount = 1;      // 0 = match objective's Emblem/Badge count, 1-100 = fixed qty
+    uint32 CustomRewardItemChancePct = 100; // Drop chance % (1-100)
+    uint32 CustomRewardItemMode = 0;       // 0 = Add alongside Emblem/Badge, 1 = Replace Emblem/Badge
+    uint32 CustomRewardItemScope = 0;      // 0 = All Objectives, 1 = Bounties Only, 2 = Dungeons/Raids/T3 Only, 3 = Non-Bounty Only
     bool RewardXPEnable = true;
     uint32 ZoneGold = 25;
     uint32 ZoneEmblems = 1;
@@ -898,6 +1048,8 @@ namespace ObjConfig
     std::unordered_map<uint64, PlayerObjectivesData> PlayerStates;
     std::unordered_map<uint64, ActiveBountyCreatureData> ActiveBounties;
     std::unordered_map<uint64, uint64> UnitVenomUntilMs;
+    std::unordered_map<uint64, TimedDotState> UnitBurnDot;
+    std::unordered_map<uint64, TimedDotState> UnitPoisonDot;
     std::unordered_map<uint64, ObjectGuid> EscortToBossGuid;
     std::unordered_map<uint64, CouncilGroupState> CouncilGroups;
     std::unordered_map<uint64, uint64> CreatureToCouncilId;
@@ -910,6 +1062,7 @@ namespace ObjConfig
 // Forward declarations
 static void SendAddonAllSync(Player* player);
 static void SendAddonObjectivesSync(Player* player);
+static void SendAddonPresetCatalog(Player* player);
 static void BroadcastAddonConfigToAll();
 static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 requestedTier = 0, std::string const& requestedPreset = "");
 static void TryStartZoneObjectiveForPlayer(Player* player, bool forceNew);
@@ -923,12 +1076,14 @@ static void TickActiveBountyAffixMechanics(Creature* target, Map* map);
 static uint8 ParseBountyAffixToken(std::string const& tok)
 {
     std::string k = ToLowerCopy(TrimCopy(tok));
-    if (k == "flamebound" || k == "flame" || k == "fire" || k == "1")    return ObjConfig::BAFX_FLAMEBOUND;
-    if (k == "frostborn" || k == "frost" || k == "2")                    return ObjConfig::BAFX_FROSTBORN;
-    if (k == "thornguard" || k == "thorn" || k == "thorns" || k == "3")  return ObjConfig::BAFX_THORNGUARD;
-    if (k == "stormcaller" || k == "storm" || k == "4")                  return ObjConfig::BAFX_STORMCALLER;
-    if (k == "shadowveil" || k == "shadow" || k == "5")                  return ObjConfig::BAFX_SHADOWVEIL;
-    if (k == "venomous" || k == "venom" || k == "6")                     return ObjConfig::BAFX_VENOMOUS;
+    if (k == "flamebound" || k == "flame" || k == "fire" || k == "1")        return ObjConfig::BAFX_FLAMEBOUND;
+    if (k == "frostborn" || k == "frost" || k == "2")                        return ObjConfig::BAFX_FROSTBORN;
+    if (k == "thornguard" || k == "thorn" || k == "thorns" || k == "3")      return ObjConfig::BAFX_THORNGUARD;
+    if (k == "stormcaller" || k == "storm" || k == "4")                      return ObjConfig::BAFX_STORMCALLER;
+    if (k == "shadowveil" || k == "shadow" || k == "5")                      return ObjConfig::BAFX_SHADOWVEIL;
+    if (k == "venomous" || k == "venom" || k == "6")                         return ObjConfig::BAFX_VENOMOUS;
+    if (k == "arcanebound" || k == "arcane" || k == "7")                     return ObjConfig::BAFX_ARCANEBOUND;
+    if (k == "tidecaller" || k == "tide" || k == "water" || k == "8")        return ObjConfig::BAFX_TIDECALLER;
     return ObjConfig::BAFX_NONE;
 }
 
@@ -956,7 +1111,7 @@ static uint8 ParseBountyAffixPool(std::string const& str)
 static uint32 CountBountyAffixBits(uint8 mask)
 {
     uint32 n = 0;
-    for (uint8 i = 0; i < 6; ++i)
+    for (uint8 i = 0; i < 8; ++i)
         if ((mask & static_cast<uint8>(1u << i)) != 0)
             ++n;
     return n;
@@ -974,6 +1129,8 @@ static std::string FormatBountyAffixNames(uint8 mask)
         { ObjConfig::BAFX_STORMCALLER, "Stormcaller" },
         { ObjConfig::BAFX_SHADOWVEIL,  "Shadowveil"  },
         { ObjConfig::BAFX_VENOMOUS,    "Venomous"    },
+        { ObjConfig::BAFX_ARCANEBOUND, "Arcanebound" },
+        { ObjConfig::BAFX_TIDECALLER,  "Tidecaller"  },
     };
 
     std::string out;
@@ -988,18 +1145,86 @@ static std::string FormatBountyAffixNames(uint8 mask)
     return out;
 }
 
-static uint32 GetBountyAffixAuraSpell(uint8 bit)
+static uint32 GetThornsSpellForLevel(uint8 level)
+{
+    if (level >= 74u) return 53307u; // Rank 8 (73 dmg)
+    if (level >= 64u) return 26992u; // Rank 7 (25 dmg)
+    if (level >= 54u) return 9910u;  // Rank 6 (18 dmg)
+    if (level >= 44u) return 9756u;  // Rank 5 (15 dmg)
+    if (level >= 34u) return 8914u;  // Rank 4 (12 dmg)
+    if (level >= 24u) return 1075u;  // Rank 3 (9 dmg)
+    if (level >= 14u) return 782u;   // Rank 2 (6 dmg)
+    return 467u;                     // Rank 1 (3 dmg)
+}
+
+static uint32 GetLightningShieldSpellForLevel(uint8 level)
+{
+    if (level >= 80u) return 49281u; // Rank 11
+    if (level >= 75u) return 49280u; // Rank 10
+    if (level >= 70u) return 25472u; // Rank 9
+    if (level >= 63u) return 25469u; // Rank 8
+    if (level >= 56u) return 10432u; // Rank 7
+    if (level >= 48u) return 10431u; // Rank 6
+    if (level >= 40u) return 8134u;  // Rank 5
+    if (level >= 32u) return 945u;   // Rank 4
+    if (level >= 24u) return 905u;   // Rank 3
+    if (level >= 16u) return 325u;   // Rank 2
+    return 324u;                     // Rank 1
+}
+
+// Automatically scales .ini default Rank-1 Thorns (467) & Lightning Shield (324) to the boss's level
+static uint32 ResolveLevelScaledSpellId(uint32 spellId, uint8 level)
+{
+    if (spellId == 467u)
+        return GetThornsSpellForLevel(level);
+    if (spellId == 324u)
+        return GetLightningShieldSpellForLevel(level);
+    return spellId;
+}
+
+static uint32 GetBountyAffixAuraSpell(uint8 bit, uint8 level = 1u)
 {
     switch (bit)
     {
         case ObjConfig::BAFX_FLAMEBOUND:  return 46231u;
         case ObjConfig::BAFX_FROSTBORN:   return 12544u;
-        case ObjConfig::BAFX_THORNGUARD:  return 467u;  
-        case ObjConfig::BAFX_STORMCALLER: return 23511u;
+        case ObjConfig::BAFX_THORNGUARD:  return GetThornsSpellForLevel(level);
+        case ObjConfig::BAFX_STORMCALLER: return GetLightningShieldSpellForLevel(level);
         case ObjConfig::BAFX_SHADOWVEIL:  return 16567u;
         case ObjConfig::BAFX_VENOMOUS:    return 22577u;
+        case ObjConfig::BAFX_ARCANEBOUND: return 45512u;
+        case ObjConfig::BAFX_TIDECALLER:  return 52127u;
         default:                          return 0u;
     }
+}
+
+static void DealLoggedAffixDamage(Unit* attacker, Unit* victim, uint32 dmg, SpellSchoolMask schoolMask, uint32 spellId)
+{
+    if (!attacker || !victim || dmg == 0u || !victim->IsAlive())
+        return;
+
+    SpellInfo const* sInfo = (spellId > 0u) ? sSpellMgr->GetSpellInfo(spellId) : nullptr;
+    if (sInfo)
+    {
+        uint32 curHp = victim->GetHealth();
+        uint32 overkill = (dmg > curHp) ? (dmg - curHp) : 0u;
+        WorldPacket data(SMSG_SPELLNONMELEEDAMAGELOG, 48);
+        data << victim->GetPackGUID();
+        data << attacker->GetPackGUID();
+        data << uint32(spellId);
+        data << uint32(dmg);
+        data << uint32(overkill);
+        data << uint8(schoolMask);
+        data << uint32(0); // absorb
+        data << uint32(0); // resist
+        data << uint8(0);  // physicalLog (false = standard spell combat log)
+        data << uint8(0);  // unused
+        data << uint32(0); // blocked
+        data << uint32(0); // HitInfo (0 = normal hit)
+        data << uint8(0);  // extend flag
+        attacker->SendMessageToSet(&data, true);
+    }
+    Unit::DealDamage(attacker, victim, dmg, nullptr, DIRECT_DAMAGE, schoolMask, sInfo, false);
 }
 
 static uint8 RollBountyAffixes(uint8 poolMask, uint32 count)
@@ -1008,7 +1233,7 @@ static uint8 RollBountyAffixes(uint8 poolMask, uint32 count)
         return 0;
 
     std::vector<uint8> bits;
-    for (uint8 i = 0; i < 6; ++i)
+    for (uint8 i = 0; i < 8; ++i)
     {
         uint8 b = static_cast<uint8>(1u << i);
         if ((poolMask & b) != 0)
@@ -1715,7 +1940,7 @@ static uint32 ExportDefaultBountyPresets(std::string const& baseDir, bool forceO
         {
              "community/README_CUSTOM_BOUNTIES.ini",
              R"GSO_README(# ==============================================================================
-#  MOD-GLOBAL-SCALING-OBJECTIVES v2.1.1 - CUSTOM & COMMUNITY BOUNTY GUIDE
+#  MOD-GLOBAL-SCALING-OBJECTIVES v2.2.0 - CUSTOM & COMMUNITY BOUNTY GUIDE
 # ==============================================================================
 #
 #  HOW IT WORKS (100% RAM-Only - ZERO SQL, ZERO MPQ, ZERO Server Restart!)
@@ -1780,8 +2005,12 @@ static uint32 ExportDefaultBountyPresets(std::string const& baseDir, bool forceO
 #  WeaponMode   = 0=Keep | 1=Hide | 2=Copy eEntry | 3 <MH> <OH> <Ranged>
 #  CreatureType = 1=Beast, 2=Dragonkin, 3=Demon, 4=Elemental, 5=Giant,
 #                 6=Undead, 7=Humanoid, 9=Mechanical
-#  Aura         = <SpellID>      (46231=Fire, 12544=Frost, 467=Thorns,
-#                                 23511=Charged, 16567=Shadowform, 22577=Toxic)
+#  Aura         = <SpellID>      (46231=Fire, 12544=Frost, 467=Thorns [auto-scaled],
+#                                 324=Lightning Shield [auto-scaled 9ch], 23511=Charged,
+#                                 16567=Shadowform, 22577=Toxic, 45512=Arcane, 52127=Water Shield)
+#  Affixes      = <list|all>     (optional thematic affix pool: flamebound, frostborn,
+#                                 thornguard, stormcaller, shadowveil, venomous,
+#                                 arcanebound, tidecaller - respects global .conf pool)
 #  Weather      = <1=Rain|2=Snow|3=Sandstorm> <0.1..1.0>
 #  CameraShake  = 0..65          |  AggroSound = <SoundEntryID>
 #  Phase50Model = <DisplayID>    (direct DisplayID only, NOT eEntry)
@@ -2058,6 +2287,7 @@ static void ParsePresetFile(
             else if (key == "creaturetype") cur.CreatureType = std::clamp<uint32>(static_cast<uint32>(std::stoul(val)), 1u, 13u);
             else if (key == "neutral")      cur.NeutralOverride = (valLow == "1" || valLow == "true") ? 1 : 0;
             else if (key == "aura")         cur.AuraSpellId = static_cast<uint32>(std::stoul(val));
+            else if (key == "affixes" || key == "affix") cur.AffixMask = ParseBountyAffixPool(val);
             else if (key == "weather")
             {
                 std::stringstream ss(val);
@@ -2258,7 +2488,7 @@ static void SendAddonConfigSync(Player* player)
         return;
 
     bool isAdmin = player->GetSession() && player->GetSession()->GetSecurity() >= SEC_ADMINISTRATOR;
-    std::ostringstream oss1, oss2, oss3;
+    std::ostringstream oss1, oss2, oss3, oss4;
 
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
@@ -2287,7 +2517,8 @@ static void SendAddonConfigSync(Player* player)
              << ObjConfig::BountyAutoSpawnChancePct << "|"
              << (isAdmin ? 1 : 0) << "|"
              << (ObjConfig::BountyAffixesEnable ? 1 : 0) << "|"
-             << ObjConfig::BountyAffixesCount;
+             << ObjConfig::BountyAffixesCount << "|"
+             << static_cast<uint32>(ObjConfig::BountyAffixesPoolMask);
 
         oss2 << "CFG2|"
              << ObjConfig::EmblemItemId << "|"
@@ -2299,7 +2530,10 @@ static void SendAddonConfigSync(Player* player)
              << ObjConfig::RaidGold << "|" << ObjConfig::RaidEmblems << "|"
              << ObjConfig::DailyGold << "|" << ObjConfig::DailyEmblems << "|"
              << ObjConfig::StreakBonusPct << "|" << ObjConfig::StreakMax << "|"
-             << ObjConfig::BountyAffixRewardBonusPct << "|" << ObjConfig::BountyAffixBonusEmblems;
+             << ObjConfig::BountyAffixRewardBonusPct << "|" << ObjConfig::BountyAffixBonusEmblems << "|"
+             << ObjConfig::CustomRewardItemId << "|" << ObjConfig::CustomRewardItemCount << "|"
+             << ObjConfig::CustomRewardItemChancePct << "|" << ObjConfig::CustomRewardItemMode << "|"
+             << ObjConfig::CustomRewardItemScope;
 
         uint32 t1Cnt = 0, t2Cnt = 0, t3Cnt = 0;
         for (auto const& pr : ObjConfig::Presets)
@@ -2315,11 +2549,22 @@ static void SendAddonConfigSync(Player* player)
              << ObjConfig::DungeonTrashCount << "|" << ObjConfig::DungeonBossCount << "|"
              << ObjConfig::RaidBossCount << "|" << ObjConfig::DailyCount << "|"
              << t1Cnt << "|" << t2Cnt << "|" << t3Cnt;
+
+        oss4 << "CFG4|"
+             << ObjConfig::AffixThornguardReflectPct << "|"
+             << ObjConfig::AffixShadowveilSpellReflectPct << "|"
+             << std::fixed << std::setprecision(1) << ObjConfig::AffixStormcallerKnockbackYards << "|"
+             << ObjConfig::AffixFrostbornCastSlowPct << "|"
+             << ObjConfig::AffixArcaneboundManaCostPct << "|"
+             << std::fixed << std::setprecision(1) << ObjConfig::AffixTidecallerHealPct << "|"
+             << ObjConfig::AffixDispelReapplyDelayMs << "|"
+             << ObjConfig::AffixStormcallerReapplyDelayMs;
     }
 
     SendAddonPacket(player, oss1.str());
     SendAddonPacket(player, oss2.str());
     SendAddonPacket(player, oss3.str());
+    SendAddonPacket(player, oss4.str());
 }
 
 static void SendAddonObjectivesSync(Player* player)
@@ -2385,7 +2630,9 @@ static void SendAddonObjectivesSync(Player* player)
             << "|" << allGuids
             << "|" << SanitizePipeText(snap.Bounty.TargetName, compactGuids ? 18u : 56u)
             << "|" << SanitizePipeText(snap.Bounty.TargetTitle, compactGuids ? 10u : 56u)
-            << "|" << councilTag;
+            << "|" << councilTag
+            << "|" << snap.Bounty.LastBearingDeg
+            << "|" << (snap.Bounty.LastInCombat ? 1 : 0);
         SendAddonPacket(player, oss.str());
     }
 
@@ -2439,6 +2686,128 @@ static void BroadcastAddonConfigToAll()
                 SendAddonAllSync(p);
 }
 
+// Streams compact preset catalog chunks to the companion addon (<= 220 bytes/msg, gently paced via m_Events)
+static void SendAddonPresetCatalog(Player* player)
+{
+    if (!player || !player->IsInWorld() || IsLikelyBotPlayer(player))
+        return;
+
+    {
+        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+        if (!ObjConfig::AddonSync)
+            return;
+    }
+
+    struct PresetRow
+    {
+        std::string Id;
+        std::string Name;
+        uint8 Tier = 1;
+        char Kind = 'S'; // S=Solo, C=Council, A=Army
+        uint32 Count = 1;
+    };
+
+    std::vector<PresetRow> rows;
+    {
+        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+        rows.reserve(ObjConfig::Presets.size());
+        for (auto const& pr : ObjConfig::Presets)
+        {
+            if (!pr.Enabled || pr.PartnerOnly)
+                continue;
+
+            PresetRow r;
+            r.Id   = SanitizePipeText(pr.Id, 36u);
+            r.Name = SanitizePipeText(pr.Name, 32u);
+            // Strip custom separators (~ and ;) so client parsing is 100% safe
+            for (char& ch : r.Id)   if (ch == '~' || ch == ';') ch = '_';
+            for (char& ch : r.Name) if (ch == '~' || ch == ';') ch = ' ';
+            r.Tier = std::clamp<uint8>(pr.Tier, 1u, 3u);
+
+            uint32 partnerCnt = static_cast<uint32>(pr.PartnerIds.size() + pr.InlinePartners.size());
+            uint32 escortCnt  = 0u;
+            for (auto const& ed : pr.Escorts)
+                escortCnt += ed.Count;
+
+            if (escortCnt >= 10u)
+            {
+                r.Kind  = 'A';
+                r.Count = escortCnt;
+            }
+            else if (partnerCnt > 0u)
+            {
+                r.Kind  = 'C';
+                r.Count = std::min<uint32>(10u, 1u + partnerCnt);
+            }
+            else
+            {
+                r.Kind  = 'S';
+                r.Count = escortCnt;
+            }
+            rows.push_back(std::move(r));
+        }
+    }
+
+    std::sort(rows.begin(), rows.end(), [](PresetRow const& a, PresetRow const& b)
+    {
+        if (a.Tier != b.Tier) return a.Tier < b.Tier;
+        return a.Name < b.Name;
+    });
+
+    // Build packets <= 215 chars each (safe below WoW 3.3.5a 255-byte CHAT_MSG_ADDON cap)
+    std::vector<std::string> packets;
+    packets.push_back("PRESETS|START|" + std::to_string(rows.size()));
+
+    std::string cur = "PRESETS|ADD|";
+    bool hasAny = false;
+    for (auto const& r : rows)
+    {
+        std::string item = r.Id + "~" + r.Name + "~" + std::to_string(static_cast<uint32>(r.Tier)) +
+                           "~" + std::string(1, r.Kind) + "~" + std::to_string(r.Count);
+        if (hasAny && (cur.size() + 1 + item.size() > 215u))
+        {
+            packets.push_back(cur);
+            cur = "PRESETS|ADD|" + item;
+        }
+        else
+        {
+            if (hasAny) cur += ";";
+            cur += item;
+            hasAny = true;
+        }
+    }
+    if (hasAny)
+        packets.push_back(cur);
+    packets.push_back("PRESETS|END|" + std::to_string(rows.size()));
+
+    // Send in gentle bursts of 12 packets every 80ms to avoid overwhelming client chat queue
+    constexpr size_t BURST_SIZE = 12u;
+    size_t totalPkts = packets.size();
+    for (size_t offset = 0; offset < totalPkts; offset += BURST_SIZE)
+    {
+        size_t endIdx = std::min(totalPkts, offset + BURST_SIZE);
+        std::vector<std::string> batch(packets.begin() + offset, packets.begin() + endIdx);
+        uint32 delayMs = static_cast<uint32>((offset / BURST_SIZE) * 80u);
+        if (delayMs == 0u)
+        {
+            for (std::string const& pkt : batch)
+                SendAddonPacket(player, pkt);
+        }
+        else
+        {
+            player->m_Events.AddEvent(new ObjCallbackEvent(
+                [player, batch = std::move(batch)]()
+                {
+                    if (!player || !player->IsInWorld())
+                        return;
+                    for (std::string const& pkt : batch)
+                        SendAddonPacket(player, pkt);
+                }
+            ), player->m_Events.CalculateTime(delayMs));
+        }
+    }
+}
+
 //==================================================================================================
 // Bounty Cleanup, Despawn & Carrier Restoration (Zero Leftovers)
 //==================================================================================================
@@ -2481,6 +2850,8 @@ static void ReleaseBountyRef(ObjectGuid const& creatureGuid, Map* map, bool yell
                     {
                         if (fleeText.empty() && !itB->second.YellFlee.empty())
                             fleeText = itB->second.YellFlee;
+                        if (itB->second.TideTotemGuid)
+                            escortsToDespawn.push_back(itB->second.TideTotemGuid);
                         ObjConfig::ActiveBounties.erase(itB);
                     }
                 }
@@ -2501,6 +2872,8 @@ static void ReleaseBountyRef(ObjectGuid const& creatureGuid, Map* map, bool yell
                     fleeText         = it->second.YellFlee;
                     aurasToRemove    = std::move(it->second.AppliedAuras);
                     escortsToDespawn = std::move(it->second.EscortGuids);
+                    if (it->second.TideTotemGuid)
+                        escortsToDespawn.push_back(it->second.TideTotemGuid);
                     bossesToDespawn.push_back(creatureGuid);
                     for (ObjectGuid const& eg : escortsToDespawn)
                         ObjConfig::EscortToBossGuid.erase(eg.GetRawValue());
@@ -2710,7 +3083,8 @@ public:
                 if (_creature->GetHealthPct() > sp.HealthPct)
                     continue;
 
-                SpellInfo const* sInfo = sSpellMgr->GetSpellInfo(sp.SpellID);
+                uint32 resolvedSpellId = ResolveLevelScaledSpellId(sp.SpellID, _creature->GetLevel());
+                SpellInfo const* sInfo = sSpellMgr->GetSpellInfo(resolvedSpellId);
                 if (!sInfo)
                     continue;
 
@@ -2743,7 +3117,7 @@ public:
                         continue;
                 }
 
-                if (_creature->CastSpell(tgt, sp.SpellID, sp.Triggered) == SPELL_CAST_OK)
+                if (_creature->CastSpell(tgt, resolvedSpellId, sp.Triggered) == SPELL_CAST_OK)
                 {
                     if (isOffensiveTimed)
                     {
@@ -2800,13 +3174,24 @@ static uint8 GetMinLevelForCurrencyItem(uint32 itemId)
     }
 }
 
-static void GrantBountyDonorAndBonusLoot(Player* player, std::vector<ObjConfig::BountyDonorLootDef> const& donors, std::vector<ObjConfig::BountyBonusItemDef> const& bonusItems)
+static void GrantBountyDonorAndBonusLoot(Player* player, std::vector<ObjConfig::BountyDonorLootDef> const& donors, std::vector<ObjConfig::BountyBonusItemDef> const& bonusItems, uint8 bountyTier = 1)
 {
     if (!player || !player->IsInWorld() || IsLikelyBotPlayer(player))
         return;
 
     bool announce = IsChatAnnounceEnabled();
     uint8 playerLvl = player->GetLevel();
+
+    uint32 activeEmblemId = 49426u, customItemId = 0u, customItemMode = 0u, customItemScope = 0u;
+    {
+        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+        activeEmblemId  = ObjConfig::EmblemItemId;
+        customItemId    = ObjConfig::CustomRewardItemId;
+        customItemMode  = ObjConfig::CustomRewardItemMode;
+        customItemScope = ObjConfig::CustomRewardItemScope;
+    }
+    bool customReplacesBountyEmblem = (customItemId > 0u && customItemMode == 1u) &&
+        (customItemScope == 0u || customItemScope == 1u || (customItemScope == 2u && bountyTier >= 3u));
 
     for (auto const& dl : donors)
     {
@@ -2851,14 +3236,24 @@ static void GrantBountyDonorAndBonusLoot(Player* player, std::vector<ObjConfig::
     {
         if (bi.ItemId == 0 || bi.Count == 0)
             continue;
-        uint8 minCurrLvl = GetMinLevelForCurrencyItem(bi.ItemId);
+
+        uint32 finalItemId = bi.ItemId;
+        // If .ini BonusItems specifies a WotLK Emblem or TBC Badge (e.g. 49426), follow the server's active Currency Preset!
+        if (GetMinLevelForCurrencyItem(finalItemId) > 0u)
+        {
+            if (activeEmblemId == 0u || customReplacesBountyEmblem)
+                continue; // Currency disabled (None/Off) or replaced by Custom Item -> never drop Frost Emblems!
+            finalItemId = activeEmblemId;
+        }
+
+        uint8 minCurrLvl = GetMinLevelForCurrencyItem(finalItemId);
         if (minCurrLvl > 0 && playerLvl < minCurrLvl)
             continue;
         if (bi.ChancePct < 100u && urand(1, 100) > bi.ChancePct)
             continue;
-        if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(bi.ItemId))
+        if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(finalItemId))
         {
-            if (player->AddItem(bi.ItemId, bi.Count) && announce && player->GetSession())
+            if (player->AddItem(finalItemId, bi.Count) && announce && player->GetSession())
                 ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r Bounty Bonus Item: |cffffd700[{}] x{}|r", proto->Name1, bi.Count);
         }
     }
@@ -2958,21 +3353,27 @@ static void EnsureDailyContractsInitialized(Player* player, bool forceReroll)
     }
 }
 
-static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std::string const& title, uint32 baseGold, uint32 baseEmblems, uint8 statBucket, float extraRewardMult = 1.0f)
+static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std::string const& title, uint32 baseGold, uint32 baseEmblems, uint8 statBucket, float extraRewardMult = 1.0f, uint8 bountyTier = 0)
 {
     if (!player || !player->IsInWorld() || IsLikelyBotPlayer(player))
         return;
 
     bool announce = true, xpOn = true, streakOn = true;
     uint32 emblemItemId = 49426, streakBonusPct = 10, streakMax = 5;
+    uint32 customItemId = 0, customItemCount = 1, customItemChance = 100, customItemMode = 0, customItemScope = 0;
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
-        announce       = ObjConfig::AnnounceChat;
-        xpOn           = ObjConfig::RewardXPEnable;
-        streakOn       = ObjConfig::StreakEnable;
-        emblemItemId   = ObjConfig::EmblemItemId;
-        streakBonusPct = ObjConfig::StreakBonusPct;
-        streakMax      = ObjConfig::StreakMax;
+        announce         = ObjConfig::AnnounceChat;
+        xpOn             = ObjConfig::RewardXPEnable;
+        streakOn         = ObjConfig::StreakEnable;
+        emblemItemId     = ObjConfig::EmblemItemId;
+        customItemId     = ObjConfig::CustomRewardItemId;
+        customItemCount  = ObjConfig::CustomRewardItemCount;
+        customItemChance = ObjConfig::CustomRewardItemChancePct;
+        customItemMode   = ObjConfig::CustomRewardItemMode;
+        customItemScope  = ObjConfig::CustomRewardItemScope;
+        streakBonusPct   = ObjConfig::StreakBonusPct;
+        streakMax        = ObjConfig::StreakMax;
     }
 
     uint32 newStreak = 0;
@@ -3024,11 +3425,44 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
         }
     }
 
+    bool customScopeMatch = (customItemScope == 0u) ||
+                            (customItemScope == 1u && statBucket == 2u) ||
+                            (customItemScope == 2u && (statBucket == 3u || (statBucket == 2u && bountyTier >= 3u))) ||
+                            (customItemScope == 3u && statBucket != 2u);
+    ItemTemplate const* customProto = (customItemId > 0u && customScopeMatch) ? sObjectMgr->GetItemTemplate(customItemId) : nullptr;
+    bool replaceEmblem = (customProto != nullptr) && (customItemMode == 1u);
+
     uint32 awardedEmblems = 0;
+    std::string awardedCurrencyName;
     uint8 minEmblemLvl = GetMinLevelForCurrencyItem(emblemItemId);
-    if (emblemItemId > 0 && baseEmblems > 0 && player->GetLevel() >= minEmblemLvl && sObjectMgr->GetItemTemplate(emblemItemId))
-        if (player->AddItem(emblemItemId, baseEmblems))
-            awardedEmblems = baseEmblems;
+    if (!replaceEmblem && emblemItemId > 0 && baseEmblems > 0 && player->GetLevel() >= minEmblemLvl)
+    {
+        if (ItemTemplate const* embProto = sObjectMgr->GetItemTemplate(emblemItemId))
+        {
+            if (player->AddItem(emblemItemId, baseEmblems))
+            {
+                awardedEmblems = baseEmblems;
+                awardedCurrencyName = embProto->Name1;
+            }
+        }
+    }
+
+    uint32 awardedCustomQty = 0;
+    std::string awardedCustomName;
+    if (customProto)
+    {
+        uint8 minCustomLvl = GetMinLevelForCurrencyItem(customItemId);
+        uint32 desiredQty  = (customItemCount == 0u) ? baseEmblems : customItemCount;
+        if (desiredQty > 0u && player->GetLevel() >= minCustomLvl &&
+            (customItemChance >= 100u || urand(1, 100) <= customItemChance))
+        {
+            if (player->AddItem(customItemId, desiredQty))
+            {
+                awardedCustomQty  = desiredQty;
+                awardedCustomName = customProto->Name1;
+            }
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
@@ -3041,9 +3475,10 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
     {
         std::ostringstream msg;
         msg << "|cff33ccff[Objectives]|r " << kindLabel << " Complete: " << title << " -> ";
-        if (finalGold > 0)      msg << "+" << finalGold << "g ";
-        if (awardedXP > 0)      msg << "+" << awardedXP << " XP ";
-        if (awardedEmblems > 0) msg << "+" << awardedEmblems << " Emblem(s) ";
+        if (finalGold > 0)        msg << "+" << finalGold << "g ";
+        if (awardedXP > 0)        msg << "+" << awardedXP << " XP ";
+        if (awardedEmblems > 0)   msg << "+" << awardedEmblems << " [" << (awardedCurrencyName.empty() ? "Emblem" : awardedCurrencyName) << "] ";
+        if (awardedCustomQty > 0) msg << "+" << awardedCustomQty << " [" << awardedCustomName << "] ";
         if (streakOn && newStreak > 0) msg << "(Streak x" << newStreak << ")";
         ChatHandler(player->GetSession()).PSendSysMessage("{}", msg.str());
     }
@@ -3052,7 +3487,8 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
     {
         std::ostringstream oss;
         oss << "COMPLETE|" << kindLabel << "|" << SanitizePipeText(title)
-            << "|" << finalGold << "|" << awardedEmblems << "|" << awardedXP << "|" << newStreak;
+            << "|" << finalGold << "|" << awardedEmblems << "|" << awardedXP << "|" << newStreak
+            << "|" << awardedCustomQty << "|" << SanitizePipeText(awardedCustomName, 36u);
         SendAddonPacket(player, oss.str());
     }
 }
@@ -3320,7 +3756,151 @@ static void ApplyModelAndWeapons(Creature* creature, uint32 modelId, bool isEntr
     }
 }
 
-static Position ComputeSafeGroundSpawnPos(Player* player, Map* map, bool isInstance, uint8 targetTier, uint32 scanRadius)
+static float ResolveLocalGroundZ(Map* map, uint32 phase, float x, float y, float refZ, bool allowDeepFallback)
+{
+    if (!map)
+        return refZ;
+    float z = map->GetHeight(phase, x, y, refZ + 2.8f, true, 40.0f);
+    if ((!std::isfinite(z) || z <= -50000.0f) && allowDeepFallback)
+        z = map->GetHeight(phase, x, y, refZ + 5.0f, true, 300.0f);
+    if ((!std::isfinite(z) || z <= -50000.0f) && allowDeepFallback)
+        z = map->GetHeight(phase, x, y, 2000.0f, true, 4000.0f);
+    if (!std::isfinite(z) || z <= -50000.0f)
+        return -100000.0f;
+    return z;
+}
+
+static bool HasOverheadObstruction(Map* map, uint32 phase, float x, float y, float z)
+{
+    if (!map)
+        return false;
+    // Detect stone bridges, archways, low roofs, or ledges overhanging the ground spot (e.g. Zul'Gurub bridges)
+    float zAbove = map->GetHeight(phase, x, y, z + 18.0f, true, 20.0f);
+    if (std::isfinite(zAbove) && zAbove > z + 2.2f)
+        return true;
+    // Also probe a vertical VMAP ray upward 6 yd (catches tree trunks, arch undersides & beams)
+    if (!IsInLineOfSightSafe(map, phase, x, y, z + 1.2f, x, y, z + 6.5f))
+        return true;
+    return false;
+}
+
+// Scores an open spawn spot: rejects underwater, overhead bridges/arches, steep cliffs, and wall/pillar clipping
+static int32 EvaluateOpenSpawnSpot(
+    Map* map,
+    uint32 phase,
+    float x,
+    float y,
+    float refZ,
+    bool isInstance,
+    bool allowDeepFallback,
+    float checkRadius,
+    float maxDeltaZ,
+    float& outZ)
+{
+    float z = ResolveLocalGroundZ(map, phase, x, y, refZ, allowDeepFallback);
+    if (!std::isfinite(z) || z <= -50000.0f)
+        return -1000;
+
+    if (!allowDeepFallback && std::abs(z - refZ) > maxDeltaZ)
+        return -500;
+
+    if (IsUnderWaterSafe(map, phase, x, y, z))
+        return -800;
+
+    int32 score = 0;
+
+    if (!isInstance)
+    {
+        if (HasOverheadObstruction(map, phase, x, y, z))
+            return -600;
+        score += IsOutdoorsSafe(map, phase, x, y, z) ? 20 : -30;
+    }
+
+    // 360-degree 8-ray VMAP & slope clearance test so large bosses/councils never spawn inside pillars/walls
+    constexpr float STEP_ANG = 6.28318530f / 8.0f;
+    int32 clearRays = 0;
+    for (int i = 0; i < 8; ++i)
+    {
+        float a  = static_cast<float>(i) * STEP_ANG;
+        float nx = x + checkRadius * std::cos(a);
+        float ny = y + checkRadius * std::sin(a);
+        float nz = ResolveLocalGroundZ(map, phase, nx, ny, z, false);
+        if (!std::isfinite(nz) || nz <= -50000.0f)
+            continue;
+        if (std::abs(nz - z) > 2.2f)
+            continue;
+        if (IsUnderWaterSafe(map, phase, nx, ny, nz))
+            continue;
+        if (!IsInLineOfSightSafe(map, phase, x, y, z + 1.8f, nx, ny, nz + 1.8f))
+            continue;
+        if (!isInstance && !IsInLineOfSightSafe(map, phase, x, y, z + 3.8f, nx, ny, nz + 3.8f))
+            continue;
+        ++clearRays;
+    }
+
+    // Require at least half the circle to be open terrain (rejects tight alcoves, walls & tree interiors)
+    if (clearRays < 4)
+        return -400 + clearRays * 10;
+
+    score += clearRays * 12; // max 96
+    outZ = z;
+    return score;
+}
+
+// Places a Council Partner or Escort cleanly around center without clipping into walls, pillars, cliffs, or bridges
+static Position ComputeSafeFormationPos(
+    Map* map,
+    uint32 phase,
+    Position const& center,
+    float desiredRadius,
+    float desiredAngle,
+    bool isInstance)
+{
+    float tx = center.GetPositionX();
+    float ty = center.GetPositionY();
+    float tz = center.GetPositionZ();
+    float orient = center.GetOrientation();
+
+    if (!map || desiredRadius <= 0.2f)
+        return center;
+
+    static constexpr float scaleFactors[4] = { 1.0f, 0.72f, 0.48f, 0.25f };
+    static constexpr float angleNudges[3]  = { 0.0f, 0.35f, -0.35f };
+
+    for (float sf : scaleFactors)
+    {
+        float r = desiredRadius * sf;
+        for (float dn : angleNudges)
+        {
+            if (sf < 0.99f && dn != 0.0f)
+                continue;
+
+            float ang = desiredAngle + dn;
+            float bx = tx + r * std::cos(ang);
+            float by = ty + r * std::sin(ang);
+            float bz = ResolveLocalGroundZ(map, phase, bx, by, tz, false);
+            if (!std::isfinite(bz) || bz <= -50000.0f)
+                continue;
+            if (std::abs(bz - tz) > 3.5f)
+                continue;
+            if (IsUnderWaterSafe(map, phase, bx, by, bz))
+                continue;
+            if (!isInstance && HasOverheadObstruction(map, phase, bx, by, bz))
+                continue;
+            // Verify clear VMAP ray from formation center to slot at waist & chest height
+            if (!IsInLineOfSightSafe(map, phase, tx, ty, tz + 1.8f, bx, by, bz + 1.8f))
+                continue;
+            if (!isInstance && !IsInLineOfSightSafe(map, phase, tx, ty, tz + 3.5f, bx, by, bz + 3.5f))
+                continue;
+
+            return Position(bx, by, bz, orient);
+        }
+    }
+
+    return center;
+}
+
+static Position ComputeSafeGroundSpawnPos(Player* player, Map* map, bool isInstance, uint8 targetTier, uint32 scanRadius, bool isLargeEncounter = false)
 {
     uint32 phase = player->GetPhaseMask();
     uint32 playerZone = player->GetZoneId();
@@ -3328,17 +3908,7 @@ static Position ComputeSafeGroundSpawnPos(Player* player, Map* map, bool isInsta
     float py = player->GetPositionY();
     float pz = player->GetPositionZ();
     float orient = player->GetOrientation();
-
-    auto resolveGroundZ = [&](float x, float y, float refZ) -> float
-    {
-        // Deep downward search (300 yd) so flying mounts always snap cleanly to real ground
-        float z = map->GetHeight(phase, x, y, refZ + 5.0f, true, 300.0f);
-        if (!std::isfinite(z) || z <= -50000.0f)
-            z = map->GetHeight(phase, x, y, 2000.0f, true, 4000.0f);
-        if (!std::isfinite(z) || z <= -50000.0f)
-            z = refZ;
-        return z;
-    };
+    float clearRadius = isLargeEncounter ? 5.5f : 3.5f;
 
     if (!isInstance)
     {
@@ -3351,10 +3921,10 @@ static Position ComputeSafeGroundSpawnPos(Player* player, Map* map, bool isInsta
         Acore::CreatureListSearcher<Acore::AnyUnitInObjectRangeCheck> searcher(player, nearby, check);
         Cell::VisitObjects(player, searcher, maxSearch);
 
-        std::vector<Creature*> sameZoneLv80Near; // 40..110 yd, same zone, Lv 80+
+        std::vector<Creature*> sameZoneLv80Near; // 32..110 yd, same zone, Lv 80+
         std::vector<Creature*> sameZoneLv80Far;  // 110..160 yd, same zone, Lv 80+
-        std::vector<Creature*> sameZoneAnyNear;  // 35..95 yd, same zone, any hostile
-        std::vector<Creature*> anyHostileNear;   // 35..120 yd, any zone fallback
+        std::vector<Creature*> sameZoneAnyNear;  // 32..95 yd, same zone, any hostile
+        std::vector<Creature*> anyHostileNear;   // 32..120 yd, any zone fallback
 
         for (Creature* c : nearby)
         {
@@ -3397,21 +3967,94 @@ static Position ComputeSafeGroundSpawnPos(Player* player, Map* map, bool isInsta
 
         if (pool && !pool->empty())
         {
-            Creature* anchor = (*pool)[urand(0, static_cast<uint32>(pool->size() - 1))];
-            float ang = static_cast<float>(urand(0, 359)) * (3.14159265f / 180.0f);
-            float off = static_cast<float>(urand(6, 12));
-            float tx = anchor->GetPositionX() + off * std::cos(ang);
-            float ty = anchor->GetPositionY() + off * std::sin(ang);
-            float tz = resolveGroundZ(tx, ty, anchor->GetPositionZ());
-            return Position(tx, ty, tz, anchor->GetOrientation());
+            // Shuffle a subset of anchors so we pick a genuinely open, unclipped clearing!
+            std::vector<Creature*> shuffled = *pool;
+            for (size_t i = shuffled.size(); i > 1; --i)
+            {
+                size_t j = urand(0, static_cast<uint32>(i - 1));
+                std::swap(shuffled[i - 1], shuffled[j]);
+            }
+
+            Position bestPos;
+            int32 bestScore = -9999;
+            size_t maxAnchors = std::min<size_t>(shuffled.size(), 14u);
+
+            for (size_t aIdx = 0; aIdx < maxAnchors; ++aIdx)
+            {
+                Creature* anchor = shuffled[aIdx];
+                float ax = anchor->GetPositionX();
+                float ay = anchor->GetPositionY();
+                float az = anchor->GetPositionZ();
+                float ao = anchor->GetOrientation();
+
+                // Candidate 0: Anchor's exact standing position (guaranteed walkable navmesh!)
+                float candZ = az;
+                int32 sc = EvaluateOpenSpawnSpot(map, phase, ax, ay, az, false, false, clearRadius, 2.5f, candZ);
+                if (sc > bestScore)
+                {
+                    bestScore = sc;
+                    bestPos = Position(ax, ay, candZ, ao);
+                }
+                if (bestScore >= 104)
+                    return bestPos;
+
+                // Candidates 1..5: Radial offsets around anchor with LOS verification from anchor
+                float baseAng = static_cast<float>(urand(0, 359)) * (3.14159265f / 180.0f);
+                for (int k = 0; k < 5; ++k)
+                {
+                    float ang = baseAng + static_cast<float>(k) * (6.28318530f / 5.0f);
+                    float off = static_cast<float>(urand(4, 9));
+                    float tx = ax + off * std::cos(ang);
+                    float ty = ay + off * std::sin(ang);
+                    float tz = az;
+                    int32 offSc = EvaluateOpenSpawnSpot(map, phase, tx, ty, az, false, false, clearRadius, 3.0f, tz);
+                    if (offSc > bestScore && IsInLineOfSightSafe(map, phase, ax, ay, az + 1.8f, tx, ty, tz + 1.8f))
+                    {
+                        bestScore = offSc;
+                        bestPos = Position(tx, ty, tz, ao);
+                    }
+                    if (bestScore >= 104)
+                        return bestPos;
+                }
+            }
+
+            if (bestScore > -500)
+                return bestPos;
         }
     }
 
-    float dist = isInstance ? 16.0f : ((targetTier == 3) ? static_cast<float>(urand(55, 85)) : static_cast<float>(urand(40, 65)));
-    float angle = orient + (static_cast<float>(urand(0, 60)) - 30.0f) * (3.14159265f / 180.0f);
-    float tx = px + dist * std::cos(angle);
-    float ty = py + dist * std::sin(angle);
-    float tz = resolveGroundZ(tx, ty, pz);
+    // Player-relative fallback: test 12 fan angles & distances to avoid cliffs, walls, pillars, and bridges
+    float baseDist = isInstance ? 16.0f : ((targetTier == 3) ? static_cast<float>(urand(50, 75)) : static_cast<float>(urand(38, 58)));
+    static constexpr float fanOffsets[12] = { 0.0f, 0.30f, -0.30f, 0.65f, -0.65f, 1.05f, -1.05f, 1.57f, -1.57f, 2.20f, -2.20f, 3.14f };
+
+    Position bestFallback;
+    int32 bestFallbackScore = -9999;
+    bool playerFlying = player->IsFlying();
+
+    for (float dAng : fanOffsets)
+    {
+        float ang = orient + dAng;
+        float tx = px + baseDist * std::cos(ang);
+        float ty = py + baseDist * std::sin(ang);
+        float tz = pz;
+        int32 sc = EvaluateOpenSpawnSpot(map, phase, tx, ty, pz, isInstance, playerFlying, clearRadius, 6.0f, tz);
+        if (sc > bestFallbackScore)
+        {
+            bestFallbackScore = sc;
+            bestFallback = Position(tx, ty, tz, orient + 3.14159265f);
+        }
+        if (bestFallbackScore >= 104)
+            return bestFallback;
+    }
+
+    if (bestFallbackScore > -600)
+        return bestFallback;
+
+    float tx = px + baseDist * std::cos(orient);
+    float ty = py + baseDist * std::sin(orient);
+    float tz = ResolveLocalGroundZ(map, phase, tx, ty, pz, true);
+    if (!std::isfinite(tz) || tz <= -50000.0f)
+        tz = pz;
     return Position(tx, ty, tz, orient + 3.14159265f);
 }
 
@@ -3590,11 +4233,31 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
         }
 
         uint8 refLevel = static_cast<uint8>(std::clamp<uint32>(player->GetLevel(), 1u, 80u));
-        Position spawnPos = ComputeSafeGroundSpawnPos(player, map, (isDun || isRaid), targetTier, scanRadius);
+        bool isLargeEncounter = isCouncil || (!preset.Escorts.empty());
+        Position spawnPos = ComputeSafeGroundSpawnPos(player, map, (isDun || isRaid), targetTier, scanRadius, isLargeEncounter);
         float tx = spawnPos.GetPositionX();
         float ty = spawnPos.GetPositionY();
         float tz = spawnPos.GetPositionZ();
-        uint8 assignedAffixes = (afxOn && afxCount > 0) ? RollBountyAffixes(afxPool, afxCount) : 0u;
+        uint8 assignedAffixes = 0u;
+        if (afxOn && afxCount > 0)
+        {
+            uint8 preferredPool = (preset.AffixMask != 0) ? static_cast<uint8>(preset.AffixMask & afxPool) : 0u;
+            if (preferredPool != 0)
+            {
+                assignedAffixes = RollBountyAffixes(preferredPool, afxCount);
+                uint32 rolled = CountBountyAffixBits(assignedAffixes);
+                if (rolled < afxCount)
+                {
+                    uint8 remPool = static_cast<uint8>(afxPool & static_cast<uint8>(~assignedAffixes));
+                    if (remPool != 0)
+                        assignedAffixes |= RollBountyAffixes(remPool, afxCount - rolled);
+                }
+            }
+            else
+            {
+                assignedAffixes = RollBountyAffixes(afxPool, afxCount);
+            }
+        }
 
         bool useNeutral = (preset.NeutralOverride >= 0) ? (preset.NeutralOverride != 0) : defaultNeutral;
         if (isDun || isRaid)
@@ -3658,12 +4321,7 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
             {
                 float cRad = (totalBosses == 2u) ? 4.5f : ((totalBosses <= 5u) ? 6.5f : 9.0f);
                 float cAng = spawnPos.GetOrientation() + (TWO_PI / static_cast<float>(totalBosses)) * static_cast<float>(bIdx);
-                float bx = tx + cRad * std::cos(cAng);
-                float by = ty + cRad * std::sin(cAng);
-                float bz = map->GetHeight(player->GetPhaseMask(), bx, by, tz + 8.0f, true, 60.0f);
-                if (!std::isfinite(bz) || bz <= -50000.0f)
-                    bz = tz;
-                bPos = Position(bx, by, bz, spawnPos.GetOrientation());
+                bPos = ComputeSafeFormationPos(map, player->GetPhaseMask(), spawnPos, cRad, cAng, (isDun || isRaid));
             }
 
             TempSummon* boss = map->SummonCreature(cEntry, bPos, nullptr, 0);
@@ -3701,28 +4359,45 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
             boss->SetName(def.Name);
             BroadcastCarrierQueryToNearby(boss);
 
+            uint8 bossAuraLvl = boss->GetLevel();
+            uint32 stormChargesCfg = 9u;
+            {
+                std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+                stormChargesCfg = ObjConfig::AffixStormcallerCharges;
+            }
+
             std::vector<uint32> aurasToCast;
             if (def.AuraSpellId > 0)
-                aurasToCast.push_back(def.AuraSpellId);
+                aurasToCast.push_back(ResolveLevelScaledSpellId(def.AuraSpellId, bossAuraLvl));
             if (bIdx == 0)
             {
-                for (uint8 i = 0; i < 6; ++i)
+                for (uint8 i = 0; i < 8; ++i)
                 {
                     uint8 bit = static_cast<uint8>(1u << i);
                     if ((assignedAffixes & bit) != 0)
                     {
-                        uint32 sp = GetBountyAffixAuraSpell(bit);
+                        uint32 sp = GetBountyAffixAuraSpell(bit, bossAuraLvl);
                         if (sp > 0 && std::find(aurasToCast.begin(), aurasToCast.end(), sp) == aurasToCast.end())
                             aurasToCast.push_back(sp);
                     }
                 }
             }
             if (aurasToCast.empty() && fallbackAuraId > 0)
-                aurasToCast.push_back(fallbackAuraId);
+                aurasToCast.push_back(ResolveLevelScaledSpellId(fallbackAuraId, bossAuraLvl));
 
+            uint32 expectedStormSpell = GetLightningShieldSpellForLevel(bossAuraLvl);
             for (uint32 auraId : aurasToCast)
+            {
                 if (auraId > 0 && !boss->HasAura(auraId))
+                {
                     boss->CastSpell(boss, auraId, true);
+                    if (auraId == expectedStormSpell)
+                    {
+                        if (Aura* lsAura = boss->GetAura(auraId))
+                            lsAura->SetCharges(static_cast<uint8>(std::clamp<uint32>(stormChargesCfg, 1u, 20u)));
+                    }
+                }
+            }
 
             spawnedBosses.push_back({ boss, cEntry, origDisp, std::move(aurasToCast), def });
         }
@@ -3784,13 +4459,7 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
                     float eAng   = (idxGlobal < ringSlots.size()) ? ringSlots[idxGlobal].Angle  : spawnPos.GetOrientation();
                     ++idxGlobal;
 
-                    float ex = tx + radius * std::cos(eAng);
-                    float ey = ty + radius * std::sin(eAng);
-                    float ez = map->GetHeight(player->GetPhaseMask(), ex, ey, tz + 8.0f, true, 60.0f);
-                    if (!std::isfinite(ez) || ez <= -50000.0f)
-                        ez = tz;
-
-                    Position escPos(ex, ey, ez, spawnPos.GetOrientation());
+                    Position escPos = ComputeSafeFormationPos(map, player->GetPhaseMask(), spawnPos, radius, eAng, (isDun || isRaid));
                     if (TempSummon* esc = map->SummonCreature(escCarrier, escPos, nullptr, 0))
                     {
                         ++spawnedForCarrier;
@@ -3838,6 +4507,7 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
                 grp.Rewarded     = false;
                 grp.Tier         = targetTier;
                 grp.AffixMask    = assignedAffixes;
+                grp.PresetId     = preset.Id;
                 grp.DisplayName  = preset.Name;
                 grp.BossGuids    = allBossGuids;
                 grp.EscortGuids  = escortGuids;
@@ -3857,6 +4527,7 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
                 data.CarrierEntry         = sb.CarrierEntry;
                 data.Tier                 = targetTier;
                 data.AffixMask            = (i == 0) ? assignedAffixes : 0u;
+                data.StormShieldApplied   = (i == 0) && ((assignedAffixes & ObjConfig::BAFX_STORMCALLER) != 0);
                 data.ExpireMs             = expireMs;
                 data.OriginalDisplayId    = sb.OrigDisplay;
                 data.PresetId             = sb.Def.Id;
@@ -3902,6 +4573,8 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
             b.ExpireMs          = expireMs;
             b.LastDist          = static_cast<uint32>(player->GetExactDist2d(leadBoss));
             b.LastDir           = ComputeCompassDir(player->GetPositionX(), player->GetPositionY(), leadBoss->GetPositionX(), leadBoss->GetPositionY());
+            b.LastBearingDeg    = ComputeBearingDeg(player->GetPositionX(), player->GetPositionY(), leadBoss->GetPositionX(), leadBoss->GetPositionY());
+            b.LastInCombat      = leadBoss->IsInCombat();
             b.LastHpPct         = 100;
             b.LastRemSec        = durSec;
             b.CouncilGroupId    = councilGroupId;
@@ -4010,22 +4683,25 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
             activeEntry.Tier = targetTier;
             activeEntry.AffixMask = assignedAffixes;
             activeEntry.ExpireMs = expireMs;
+            uint8 chosenLvl = chosen->GetLevel();
+            activeEntry.StormShieldApplied = ((assignedAffixes & ObjConfig::BAFX_STORMCALLER) != 0);
             if (assignedAffixes != 0)
             {
-                for (uint8 i = 0; i < 6; ++i)
+                for (uint8 i = 0; i < 8; ++i)
                 {
                     uint8 bit = static_cast<uint8>(1u << i);
                     if ((assignedAffixes & bit) != 0)
                     {
-                        uint32 sp = GetBountyAffixAuraSpell(bit);
+                        uint32 sp = GetBountyAffixAuraSpell(bit, chosenLvl);
                         if (sp > 0) { activeEntry.AppliedAuras.push_back(sp); aurasToCast.push_back(sp); }
                     }
                 }
             }
             else if (fallbackAuraId > 0)
             {
-                activeEntry.AppliedAuras.push_back(fallbackAuraId);
-                aurasToCast.push_back(fallbackAuraId);
+                uint32 sp = ResolveLevelScaledSpellId(fallbackAuraId, chosenLvl);
+                activeEntry.AppliedAuras.push_back(sp);
+                aurasToCast.push_back(sp);
             }
         }
         else
@@ -4035,9 +4711,22 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
         }
     }
 
+    uint32 stormChargesMode0 = 9u;
+    {
+        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+        stormChargesMode0 = ObjConfig::AffixStormcallerCharges;
+    }
+    uint32 expectedStormMode0 = GetLightningShieldSpellForLevel(chosen->GetLevel());
     for (uint32 auraId : aurasToCast)
+    {
         if (auraId > 0 && !chosen->HasAura(auraId))
+        {
             chosen->CastSpell(chosen, auraId, true);
+            if ((assignedAffixes & ObjConfig::BAFX_STORMCALLER) != 0 && auraId == expectedStormMode0)
+                if (Aura* lsAura = chosen->GetAura(auraId))
+                    lsAura->SetCharges(static_cast<uint8>(std::clamp<uint32>(stormChargesMode0, 1u, 20u)));
+        }
+    }
 
     if (assignedAffixes != 0)
     {
@@ -4055,9 +4744,11 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
     b.AffixMask   = assignedAffixes;
     b.TargetName  = chosen->GetName();
     b.ExpireMs    = expireMs;
-    b.LastDist    = static_cast<uint32>(player->GetExactDist2d(chosen));
-    b.LastDir     = ComputeCompassDir(player->GetPositionX(), player->GetPositionY(), chosen->GetPositionX(), chosen->GetPositionY());
-    b.LastHpPct   = static_cast<uint32>(chosen->GetHealthPct());
+    b.LastDist       = static_cast<uint32>(player->GetExactDist2d(chosen));
+    b.LastDir        = ComputeCompassDir(player->GetPositionX(), player->GetPositionY(), chosen->GetPositionX(), chosen->GetPositionY());
+    b.LastBearingDeg = ComputeBearingDeg(player->GetPositionX(), player->GetPositionY(), chosen->GetPositionX(), chosen->GetPositionY());
+    b.LastInCombat   = chosen->IsInCombat();
+    b.LastHpPct      = static_cast<uint32>(chosen->GetHealthPct());
     b.LastRemSec  = durSec;
 
     {
@@ -4134,21 +4825,231 @@ static void TryStartInstanceObjectiveForPlayer(Player* player)
     SendAddonObjectivesSync(player);
 }
 
+class TideTotemPulseEvent : public BasicEvent
+{
+public:
+    TideTotemPulseEvent(Creature* totem, ObjectGuid bossGuid, uint64 expireMs, uint32 pulseMs, float healPct, float healRadius)
+        : _totem(totem), _bossGuid(bossGuid), _expireMs(expireMs), _pulseMs(pulseMs), _healPct(healPct), _healRadius(healRadius) { }
+
+    bool Execute(uint64, uint32) override
+    {
+        if (!_totem || !_totem->IsInWorld() || !_totem->IsAlive() || _totem->isDead())
+            return true;
+
+        Map* map = _totem->FindMap();
+        if (!map)
+            return true;
+
+        uint64 nowMs = GetSteadyNowMs();
+        if (nowMs >= _expireMs)
+        {
+            _totem->DespawnOrUnsummon();
+            return true;
+        }
+
+        Creature* boss = map->GetCreature(_bossGuid);
+        if (!boss || !boss->IsInWorld() || !boss->IsAlive() || boss->isDead() || !boss->IsInCombat())
+        {
+            _totem->DespawnOrUnsummon();
+            return true;
+        }
+
+        // Collect strictly the spawn group's members (boss + council partners + escorts), NEVER random wild mobs or self
+        std::vector<ObjectGuid> groupGuids;
+        {
+            std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+            auto itB = ObjConfig::ActiveBounties.find(_bossGuid.GetRawValue());
+            if (itB == ObjConfig::ActiveBounties.end())
+            {
+                _totem->DespawnOrUnsummon();
+                return true;
+            }
+
+            groupGuids.push_back(_bossGuid);
+            for (ObjectGuid const& eg : itB->second.EscortGuids)
+                groupGuids.push_back(eg);
+
+            if (itB->second.CouncilGroupId != 0)
+            {
+                auto itGrp = ObjConfig::CouncilGroups.find(itB->second.CouncilGroupId);
+                if (itGrp != ObjConfig::CouncilGroups.end())
+                {
+                    for (ObjectGuid const& bg : itGrp->second.BossGuids)
+                        if (std::find(groupGuids.begin(), groupGuids.end(), bg) == groupGuids.end())
+                            groupGuids.push_back(bg);
+                    for (ObjectGuid const& eg : itGrp->second.EscortGuids)
+                        if (std::find(groupGuids.begin(), groupGuids.end(), eg) == groupGuids.end())
+                            groupGuids.push_back(eg);
+                }
+            }
+        }
+
+        bool healedAny = false;
+        for (ObjectGuid const& mg : groupGuids)
+        {
+            if (mg == _totem->GetGUID()) // Totem NEVER heals itself
+                continue;
+
+            Creature* member = map->GetCreature(mg);
+            if (!member || !member->IsInWorld() || !member->IsAlive() || member->isDead())
+                continue;
+            if (!_totem->IsWithinDistInMap(member, _healRadius))
+                continue;
+            if (member->GetHealth() >= member->GetMaxHealth())
+                continue;
+
+            uint32 healAmt = std::max<uint32>(1u, static_cast<uint32>(
+                std::round(static_cast<double>(member->GetMaxHealth()) * (static_cast<double>(_healPct) / 100.0))));
+            member->ModifyHealth(static_cast<int32>(healAmt));
+            healedAny = true;
+        }
+
+        if (healedAny)
+            _totem->CastSpell(_totem, 39609u, true);
+
+        _totem->m_Events.AddEvent(
+            new TideTotemPulseEvent(_totem, _bossGuid, _expireMs, _pulseMs, _healPct, _healRadius),
+            _totem->m_Events.CalculateTime(std::max<uint32>(1000u, _pulseMs)));
+        return true;
+    }
+
+private:
+    Creature* _totem;
+    ObjectGuid _bossGuid;
+    uint64 _expireMs;
+    uint32 _pulseMs;
+    float _healPct;
+    float _healRadius;
+};
+
+static void SpawnTidecallerTotem(Creature* boss, Map* map, uint32 durationMs, uint32 hpPct, uint32 pulseMs, float healPct, float healRadius)
+{
+    if (!boss || !map || !boss->IsInWorld() || !boss->IsAlive())
+        return;
+
+    uint32 totemCarrier = LeaseCarrierEntry(0);
+    if (totemCarrier == 0)
+        return;
+
+    uint8 refLvl = static_cast<uint8>(std::clamp<uint32>(boss->GetLevel(), 1u, 80u));
+    PatchCarrierTemplateInRAM(totemCarrier, "Healing Tide Totem", "Tidecaller's Totem", CREATURE_TYPE_TOTEM, 0u, refLvl, true, false, 1.0f, 0.1f);
+
+    float ang = static_cast<float>(urand(0, 359)) * (3.14159265f / 180.0f);
+    float tx = boss->GetPositionX() + 3.5f * std::cos(ang);
+    float ty = boss->GetPositionY() + 3.5f * std::sin(ang);
+    float tz = map->GetHeight(boss->GetPhaseMask(), tx, ty, boss->GetPositionZ() + 5.0f, true, 30.0f);
+    if (!std::isfinite(tz) || tz <= -50000.0f)
+        tz = boss->GetPositionZ();
+
+    Position pos(tx, ty, tz, boss->GetOrientation());
+    TempSummon* totem = map->SummonCreature(totemCarrier, pos, nullptr, durationMs);
+    if (!totem)
+    {
+        RestoreAndReleaseCarrierEntry(totemCarrier);
+        return;
+    }
+
+    TrackSummonedCarrierGuid(totem->GetGUID().GetRawValue(), totemCarrier);
+    totem->SetTempSummonType(TEMPSUMMON_TIMED_DESPAWN);
+    totem->SetReactState(REACT_PASSIVE);
+    totem->SetControlled(true, UNIT_STATE_ROOT);
+    SetUnitFactionSafe(totem, 14u); // Hostile so players can immediately focus & destroy it
+    totem->SetUInt32Value(UNIT_FIELD_FLAGS, (totem->GetUInt32Value(UNIT_FIELD_FLAGS) & ~0x02060186u) | 0x00000200u);
+
+    uint32 zeroW[3] = { 0, 0, 0 };
+    uint32 dummyDisp = 0;
+    ApplyModelAndWeapons(totem, 10467u, true, 1.0f, 1u, zeroW, dummyDisp); // Entry 10467 = Mana Tide Totem visual
+    totem->SetName("Healing Tide Totem");
+    BroadcastCarrierQueryToNearby(totem);
+
+    uint32 totemHp = std::max<uint32>(1u, static_cast<uint32>(
+        std::round(static_cast<double>(boss->GetMaxHealth()) * (static_cast<double>(std::clamp<uint32>(hpPct, 1u, 100u)) / 100.0))));
+    totem->SetMaxHealth(totemHp);
+    totem->SetHealth(totemHp);
+    totem->CastSpell(totem, 39609u, true);
+
+    {
+        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+        auto it = ObjConfig::ActiveBounties.find(boss->GetGUID().GetRawValue());
+        if (it != ObjConfig::ActiveBounties.end())
+            it->second.TideTotemGuid = totem->GetGUID();
+    }
+
+    uint64 expireMs = GetSteadyNowMs() + static_cast<uint64>(durationMs);
+    totem->m_Events.AddEvent(
+        new TideTotemPulseEvent(totem, boss->GetGUID(), expireMs, pulseMs, healPct, healRadius),
+        totem->m_Events.CalculateTime(std::max<uint32>(1000u, pulseMs)));
+}
+
 static void TickActiveBountyAffixMechanics(Creature* target, Map* map)
 {
     if (!target || !map || !target->IsInWorld() || !target->IsAlive() || target->isDead())
         return;
 
+    uint32 dispelReapplyMs = 20000u;
+    uint32 shadowDurMs = 3500u, shadowCdMs = 7000u;
+    float shadowLashPct = 5.0f;
+    float frostPulsePct = 5.0f;
+    uint32 frostSlowPct = 35u, frostSlowDurMs = 5000u;
+    uint32 stormCharges = 9u, stormReapplyMs = 8000u;
+    float stormDischargePct = 8.0f, stormRadius = 20.0f, stormKbYards = 20.0f;
+    float venomSplashPct = 3.0f, venomDotPctPerStack = 1.5f;
+    uint32 venomMaxStacks = 5u, venomDurMs = 10000u;
+    float flameNovaPct = 6.0f, flameBurnPct = 3.0f;
+    uint32 flameBurnDurMs = 6000u;
+    float arcaneExpPct = 5.0f, arcaneRadius = 20.0f;
+    uint32 arcaneManaPct = 100u, arcaneManaDurMs = 5000u;
+    uint32 tideCdMs = 20000u, tideDurMs = 15000u, tideHpPct = 10u, tidePulseMs = 3000u;
+    float tideHealPct = 3.0f, tideHealRadius = 40.0f;
+
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
         if (!ObjConfig::Enable || !ObjConfig::BountyEnable || !ObjConfig::BountyAffixesEnable)
             return;
+        dispelReapplyMs     = ObjConfig::AffixDispelReapplyDelayMs;
+        shadowDurMs         = ObjConfig::AffixShadowveilDurationMs;
+        shadowCdMs          = ObjConfig::AffixShadowveilCooldownMs;
+        shadowLashPct       = ObjConfig::AffixShadowveilLashPctHP;
+        frostPulsePct       = ObjConfig::AffixFrostbornPulsePctHP;
+        frostSlowPct        = ObjConfig::AffixFrostbornCastSlowPct;
+        frostSlowDurMs      = ObjConfig::AffixFrostbornCastSlowDurationMs;
+        stormCharges        = ObjConfig::AffixStormcallerCharges;
+        stormDischargePct   = ObjConfig::AffixStormcallerDischargePctHP;
+        stormRadius         = ObjConfig::AffixStormcallerDischargeRadius;
+        stormKbYards        = ObjConfig::AffixStormcallerKnockbackYards;
+        stormReapplyMs      = ObjConfig::AffixStormcallerReapplyDelayMs;
+        venomSplashPct      = ObjConfig::AffixVenomousSplashPctHP;
+        venomDotPctPerStack = ObjConfig::AffixVenomousPoisonPctPerStack;
+        venomMaxStacks      = ObjConfig::AffixVenomousMaxStacks;
+        venomDurMs          = ObjConfig::AffixVenomousPoisonDurationMs;
+        flameNovaPct        = ObjConfig::AffixFlameboundNovaPctHP;
+        flameBurnPct        = ObjConfig::AffixFlameboundBurnPctPerTick;
+        flameBurnDurMs      = ObjConfig::AffixFlameboundBurnDurationMs;
+        arcaneExpPct        = ObjConfig::AffixArcaneboundExplosionPctHP;
+        arcaneRadius        = ObjConfig::AffixArcaneboundExplosionRadius;
+        arcaneManaPct       = ObjConfig::AffixArcaneboundManaCostPct;
+        arcaneManaDurMs     = ObjConfig::AffixArcaneboundManaCostDurationMs;
+        tideCdMs            = ObjConfig::AffixTidecallerTotemCooldownMs;
+        tideDurMs           = ObjConfig::AffixTidecallerTotemDurationMs;
+        tideHpPct           = ObjConfig::AffixTidecallerTotemHpPct;
+        tidePulseMs         = ObjConfig::AffixTidecallerPulseIntervalMs;
+        tideHealPct         = ObjConfig::AffixTidecallerHealPct;
+        tideHealRadius      = ObjConfig::AffixTidecallerHealRadius;
     }
 
     uint64 rawGuid = target->GetGUID().GetRawValue();
     uint64 nowMs = GetSteadyNowMs();
     uint8 affixMask = 0;
     bool shouldPulse = false;
+    bool shouldTickDots = false;
+    bool triggerShadowShroud = false;
+    bool checkStormDischarge = false;
+    bool reapplyStormShield = false;
+    bool checkThornsReapply = false;
+    bool checkFrostReapply = false;
+    bool checkTideShieldReapply = false;
+    bool spawnTideTotem = false;
+    ObjectGuid existingTotemGuid;
 
     {
         std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
@@ -4158,29 +5059,105 @@ static void TickActiveBountyAffixMechanics(Creature* target, Map* map)
 
         if (!target->IsInCombat())
         {
-            it->second.NextPulseMs = 0;
-            it->second.ShadowShroudUntilMs = 0;
+            it->second.NextPulseMs             = 0;
+            it->second.NextDotTickMs           = 0;
+            it->second.NextShadowShroudMs      = 0;
+            it->second.ShadowShroudUntilMs     = 0;
+            it->second.NextThornsReapplyMs     = 0;
+            it->second.NextFrostReapplyMs      = 0;
+            it->second.NextTideShieldReapplyMs = 0;
+            it->second.NextStormReapplyMs      = 0;
+            it->second.NextTideTotemMs         = 0;
             return;
         }
 
         affixMask = it->second.AffixMask;
-        if (it->second.NextPulseMs == 0)
-        {
-            it->second.NextPulseMs = nowMs + 4000ULL;
-            return;
-        }
 
-        if (nowMs >= it->second.NextPulseMs)
+        // 1. Main 7s affix pulse
+        if (it->second.NextPulseMs == 0)
+            it->second.NextPulseMs = nowMs + 4000ULL;
+        else if (nowMs >= it->second.NextPulseMs)
         {
             it->second.NextPulseMs = nowMs + 7000ULL;
             shouldPulse = true;
-            if ((affixMask & ObjConfig::BAFX_SHADOWVEIL) != 0)
-                it->second.ShadowShroudUntilMs = nowMs + 3500ULL;
+        }
+
+        // 2. DoT tick (every 2s for Flamebound Burn & Venomous stackable Poison)
+        if ((affixMask & (ObjConfig::BAFX_FLAMEBOUND | ObjConfig::BAFX_VENOMOUS)) != 0)
+        {
+            if (it->second.NextDotTickMs == 0)
+                it->second.NextDotTickMs = nowMs + 2000ULL;
+            else if (nowMs >= it->second.NextDotTickMs)
+            {
+                it->second.NextDotTickMs = nowMs + 2000ULL;
+                shouldTickDots = true;
+            }
+        }
+
+        // 3. Shadowveil configurable Duration & Cooldown
+        if ((affixMask & ObjConfig::BAFX_SHADOWVEIL) != 0)
+        {
+            if (it->second.NextShadowShroudMs == 0)
+                it->second.NextShadowShroudMs = nowMs + 3000ULL;
+            else if (nowMs >= it->second.NextShadowShroudMs)
+            {
+                it->second.ShadowShroudUntilMs = nowMs + static_cast<uint64>(shadowDurMs);
+                it->second.NextShadowShroudMs  = nowMs + static_cast<uint64>(std::max<uint32>(shadowCdMs, shadowDurMs + 1000u));
+                triggerShadowShroud = true;
+            }
+        }
+
+        // 4. Dispellable/charge aura refresh (20s counterplay window after dispel or charge depletion)
+        if ((affixMask & ObjConfig::BAFX_THORNGUARD) != 0)
+        {
+            if (it->second.NextThornsReapplyMs > 0 && nowMs >= it->second.NextThornsReapplyMs)
+            {
+                it->second.NextThornsReapplyMs = 0;
+                checkThornsReapply = true;
+            }
+        }
+        if ((affixMask & ObjConfig::BAFX_FROSTBORN) != 0)
+        {
+            if (it->second.NextFrostReapplyMs > 0 && nowMs >= it->second.NextFrostReapplyMs)
+            {
+                it->second.NextFrostReapplyMs = 0;
+                checkFrostReapply = true;
+            }
+        }
+        if ((affixMask & ObjConfig::BAFX_TIDECALLER) != 0)
+        {
+            if (it->second.NextTideShieldReapplyMs > 0 && nowMs >= it->second.NextTideShieldReapplyMs)
+            {
+                it->second.NextTideShieldReapplyMs = 0;
+                checkTideShieldReapply = true;
+            }
+        }
+
+        // 5. Stormcaller Lightning Shield 9-charge cycle
+        if ((affixMask & ObjConfig::BAFX_STORMCALLER) != 0)
+        {
+            if (it->second.StormShieldApplied)
+                checkStormDischarge = true;
+            else if (it->second.NextStormReapplyMs > 0 && nowMs >= it->second.NextStormReapplyMs)
+            {
+                it->second.NextStormReapplyMs = 0;
+                reapplyStormShield = true;
+            }
+        }
+
+        // 6. Tidecaller Healing Tide Totem cycle
+        if ((affixMask & ObjConfig::BAFX_TIDECALLER) != 0)
+        {
+            existingTotemGuid = it->second.TideTotemGuid;
+            if (it->second.NextTideTotemMs == 0)
+                it->second.NextTideTotemMs = nowMs + 5000ULL;
+            else if (nowMs >= it->second.NextTideTotemMs)
+            {
+                it->second.NextTideTotemMs = nowMs + static_cast<uint64>(std::max<uint32>(5000u, tideCdMs));
+                spawnTideTotem = true;
+            }
         }
     }
-
-    if (!shouldPulse)
-        return;
 
     auto collectCombatEnemiesInRange = [&](float radius) -> std::vector<Player*>
     {
@@ -4195,17 +5172,205 @@ static void TickActiveBountyAffixMechanics(Creature* target, Map* map)
         return out;
     };
 
+    // Thornguard: if dispelled, schedule configurable counterplay window before re-applying level-scaled Thorns (0 = stays dispelled)
+    if ((affixMask & ObjConfig::BAFX_THORNGUARD) != 0 && dispelReapplyMs > 0u)
+    {
+        uint32 thornsId = GetThornsSpellForLevel(target->GetLevel());
+        if (!target->HasAura(thornsId))
+        {
+            if (checkThornsReapply)
+                target->CastSpell(target, thornsId, true);
+            else
+            {
+                std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                auto it = ObjConfig::ActiveBounties.find(rawGuid);
+                if (it != ObjConfig::ActiveBounties.end() && it->second.NextThornsReapplyMs == 0)
+                    it->second.NextThornsReapplyMs = nowMs + static_cast<uint64>(std::max<uint32>(1000u, dispelReapplyMs));
+            }
+        }
+    }
+
+    // Frostborn: if Frost Armor (12544) is dispelled, re-apply after DispelReapplyDelayMs (0 = stays dispelled)
+    if ((affixMask & ObjConfig::BAFX_FROSTBORN) != 0 && dispelReapplyMs > 0u)
+    {
+        if (!target->HasAura(12544u))
+        {
+            if (checkFrostReapply)
+                target->CastSpell(target, 12544u, true);
+            else
+            {
+                std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                auto it = ObjConfig::ActiveBounties.find(rawGuid);
+                if (it != ObjConfig::ActiveBounties.end() && it->second.NextFrostReapplyMs == 0)
+                    it->second.NextFrostReapplyMs = nowMs + static_cast<uint64>(std::max<uint32>(1000u, dispelReapplyMs));
+            }
+        }
+    }
+
+    // Tidecaller: if Water Shield (52127) is dispelled or runs out of charges, re-apply after DispelReapplyDelayMs (0 = stays dispelled)
+    if ((affixMask & ObjConfig::BAFX_TIDECALLER) != 0 && dispelReapplyMs > 0u)
+    {
+        if (!target->HasAura(52127u))
+        {
+            if (checkTideShieldReapply)
+                target->CastSpell(target, 52127u, true);
+            else
+            {
+                std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                auto it = ObjConfig::ActiveBounties.find(rawGuid);
+                if (it != ObjConfig::ActiveBounties.end() && it->second.NextTideShieldReapplyMs == 0)
+                    it->second.NextTideShieldReapplyMs = nowMs + static_cast<uint64>(std::max<uint32>(1000u, dispelReapplyMs));
+            }
+        }
+    }
+
+    // Stormcaller: check if 9-charge Lightning Shield reached 0 charges -> Thunderstorm Discharge!
+    if (checkStormDischarge)
+    {
+        uint32 lsSpellId = GetLightningShieldSpellForLevel(target->GetLevel());
+        if (!target->HasAura(lsSpellId))
+        {
+            {
+                std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                auto it = ObjConfig::ActiveBounties.find(rawGuid);
+                if (it != ObjConfig::ActiveBounties.end())
+                {
+                    it->second.StormShieldApplied = false;
+                    it->second.NextStormReapplyMs = (stormReapplyMs > 0u)
+                        ? (nowMs + static_cast<uint64>(std::max<uint32>(1000u, stormReapplyMs)))
+                        : 0ULL;
+                }
+            }
+
+            target->HandleEmoteCommand(54);
+            target->CastSpell(target, 46292u, true); // Visual lightning nova burst (no native knockback)
+            auto victims = collectCombatEnemiesInRange(stormRadius);
+            for (Player* p : victims)
+            {
+                uint32 dmg = std::max<uint32>(1u, static_cast<uint32>(p->GetMaxHealth() * (stormDischargePct / 100.0)));
+                DealLoggedAffixDamage(target, p, dmg, SPELL_SCHOOL_MASK_NATURE, 51490u); // Logged as Thunderstorm
+                if (stormKbYards > 0.1f)
+                {
+                    float speedXY = std::clamp(stormKbYards, 1.0f, 50.0f);
+                    float speedZ  = std::clamp(stormKbYards * 0.4f, 4.0f, 12.0f);
+                    p->KnockbackFrom(target->GetPositionX(), target->GetPositionY(), speedXY, speedZ);
+                }
+            }
+        }
+    }
+    else if (reapplyStormShield)
+    {
+        uint32 lsSpellId = GetLightningShieldSpellForLevel(target->GetLevel());
+        target->CastSpell(target, lsSpellId, true);
+        if (Aura* lsAura = target->GetAura(lsSpellId))
+            lsAura->SetCharges(static_cast<uint8>(std::clamp<uint32>(stormCharges, 1u, 20u)));
+        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+        auto it = ObjConfig::ActiveBounties.find(rawGuid);
+        if (it != ObjConfig::ActiveBounties.end())
+            it->second.StormShieldApplied = true;
+    }
+
+    // Tidecaller: summon Healing Tide Totem if none alive
+    if (spawnTideTotem)
+    {
+        bool totemAlive = false;
+        if (existingTotemGuid)
+            if (Creature* oldTotem = map->GetCreature(existingTotemGuid))
+                totemAlive = oldTotem->IsInWorld() && oldTotem->IsAlive() && !oldTotem->isDead();
+        if (!totemAlive)
+            SpawnTidecallerTotem(target, map, tideDurMs, tideHpPct, tidePulseMs, tideHealPct, tideHealRadius);
+    }
+
+    // Shadowveil: Shroud activation + Shadow Lash on tank
+    if (triggerShadowShroud)
+    {
+        target->CastSpell(target, 24085u, true);
+        if (Unit* victim = target->GetVictim())
+        {
+            if (victim->IsAlive() && target->IsWithinDistInMap(victim, 30.0f))
+            {
+                target->HandleEmoteCommand(54);
+                uint32 dmg = std::max<uint32>(1u, static_cast<uint32>(victim->GetMaxHealth() * (shadowLashPct / 100.0)));
+                DealLoggedAffixDamage(target, victim, dmg, SPELL_SCHOOL_MASK_SHADOW, 16567u);
+            }
+        }
+    }
+
+    // DoT Ticks (Flamebound Burn & Venomous stackable Poison)
+    if (shouldTickDots)
+    {
+        auto victims = collectCombatEnemiesInRange(45.0f);
+        for (Player* p : victims)
+        {
+            uint64 pGuid = p->GetGUID().GetRawValue();
+
+            if ((affixMask & ObjConfig::BAFX_FLAMEBOUND) != 0 && flameBurnPct > 0.0f)
+            {
+                bool burnActive = false;
+                {
+                    std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                    auto itB = ObjConfig::UnitBurnDot.find(pGuid);
+                    if (itB != ObjConfig::UnitBurnDot.end())
+                    {
+                        if (nowMs < itB->second.ExpireMs)
+                            burnActive = true;
+                        else
+                            ObjConfig::UnitBurnDot.erase(itB);
+                    }
+                }
+                if (burnActive)
+                {
+                    uint32 dmg = std::max<uint32>(1u, static_cast<uint32>(p->GetMaxHealth() * (flameBurnPct / 100.0)));
+                    DealLoggedAffixDamage(target, p, dmg, SPELL_SCHOOL_MASK_FIRE, 12654u); // Logged as Ignite
+                }
+            }
+
+            if ((affixMask & ObjConfig::BAFX_VENOMOUS) != 0 && venomDotPctPerStack > 0.0f)
+            {
+                uint8 stacks = 0;
+                {
+                    std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                    auto itP = ObjConfig::UnitPoisonDot.find(pGuid);
+                    if (itP != ObjConfig::UnitPoisonDot.end())
+                    {
+                        // If healer cleansed/dispelled the Poison aura (2818), clear stacks immediately!
+                        if (nowMs >= itP->second.ExpireMs || !p->HasAura(2818u))
+                            ObjConfig::UnitPoisonDot.erase(itP);
+                        else
+                            stacks = itP->second.Stacks;
+                    }
+                }
+                if (stacks > 0)
+                {
+                    double pct = (static_cast<double>(venomDotPctPerStack) * static_cast<double>(stacks)) / 100.0;
+                    uint32 dmg = std::max<uint32>(1u, static_cast<uint32>(p->GetMaxHealth() * pct));
+                    DealLoggedAffixDamage(target, p, dmg, SPELL_SCHOOL_MASK_NATURE, 2818u); // Logged as Deadly Poison
+                }
+            }
+        }
+    }
+
+    if (!shouldPulse)
+        return;
+
+    // Main 7s pulses
     if ((affixMask & ObjConfig::BAFX_FLAMEBOUND) != 0)
     {
         auto victims = collectCombatEnemiesInRange(15.0f);
         if (!victims.empty())
         {
             target->HandleEmoteCommand(54);
-            target->CastSpell(target, 24085, true);
+            target->CastSpell(target, 24085u, true);
             for (Player* p : victims)
             {
-                p->CastSpell(p, 24085, true);
-                Unit::DealDamage(target, p, std::max<uint32>(1u, static_cast<uint32>(p->GetMaxHealth() * 0.06)), nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_FIRE, nullptr, false);
+                p->CastSpell(p, 24085u, true);
+                uint32 dmg = std::max<uint32>(1u, static_cast<uint32>(p->GetMaxHealth() * (flameNovaPct / 100.0)));
+                DealLoggedAffixDamage(target, p, dmg, SPELL_SCHOOL_MASK_FIRE, 23462u); // Logged as Fire Nova
+                if (flameBurnDurMs > 0u && flameBurnPct > 0.0f)
+                {
+                    std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                    ObjConfig::UnitBurnDot[p->GetGUID().GetRawValue()] = { nowMs + static_cast<uint64>(flameBurnDurMs), 1u };
+                }
             }
         }
     }
@@ -4216,39 +5381,21 @@ static void TickActiveBountyAffixMechanics(Creature* target, Map* map)
         if (!victims.empty())
         {
             target->HandleEmoteCommand(54);
-            target->CastSpell(target, 24085, true);
+            target->CastSpell(target, 24085u, true);
+            int32 slowBp = -static_cast<int32>(std::clamp<uint32>(frostSlowPct, 1u, 90u));
             for (Player* p : victims)
-                Unit::DealDamage(target, p, std::max<uint32>(1u, static_cast<uint32>(p->GetMaxHealth() * 0.05)), nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_FROST, nullptr, false);
-        }
-    }
-
-    if ((affixMask & ObjConfig::BAFX_STORMCALLER) != 0)
-    {
-        auto victims = collectCombatEnemiesInRange(35.0f);
-        if (!victims.empty())
-        {
-            target->HandleEmoteCommand(53);
-            size_t hits = std::min<size_t>(3u, victims.size());
-            for (size_t i = 0; i < hits; ++i)
             {
-                size_t pick = urand(static_cast<uint32>(i), static_cast<uint32>(victims.size() - 1));
-                std::swap(victims[i], victims[pick]);
-                Player* p = victims[i];
-                p->CastSpell(p, 24085, true);
-                Unit::DealDamage(target, p, std::max<uint32>(1u, static_cast<uint32>(p->GetMaxHealth() * 0.06)), nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NATURE, nullptr, false);
-            }
-        }
-    }
-
-    if ((affixMask & ObjConfig::BAFX_SHADOWVEIL) != 0)
-    {
-        target->CastSpell(target, 24085, true);
-        if (Unit* victim = target->GetVictim())
-        {
-            if (victim->IsAlive() && target->IsWithinDistInMap(victim, 30.0f))
-            {
-                target->HandleEmoteCommand(54);
-                Unit::DealDamage(target, victim, std::max<uint32>(1u, static_cast<uint32>(victim->GetMaxHealth() * 0.05)), nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_SHADOW, nullptr, false);
+                uint32 dmg = std::max<uint32>(1u, static_cast<uint32>(p->GetMaxHealth() * (frostPulsePct / 100.0)));
+                DealLoggedAffixDamage(target, p, dmg, SPELL_SCHOOL_MASK_FROST, 15532u); // Logged as Frost Nova
+                if (frostSlowPct > 0u && frostSlowDurMs > 0u)
+                {
+                    target->CastCustomSpell(p, 5760u, &slowBp, nullptr, nullptr, true);
+                    if (Aura* slowAur = p->GetAura(5760u, target->GetGUID()))
+                    {
+                        slowAur->SetMaxDuration(static_cast<int32>(frostSlowDurMs));
+                        slowAur->SetDuration(static_cast<int32>(frostSlowDurMs));
+                    }
+                }
             }
         }
     }
@@ -4260,7 +5407,56 @@ static void TickActiveBountyAffixMechanics(Creature* target, Map* map)
         {
             target->HandleEmoteCommand(54);
             for (Player* p : victims)
-                Unit::DealDamage(target, p, std::max<uint32>(1u, static_cast<uint32>(p->GetMaxHealth() * 0.04)), nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NATURE, nullptr, false);
+            {
+                uint32 dmg = std::max<uint32>(1u, static_cast<uint32>(p->GetMaxHealth() * (venomSplashPct / 100.0)));
+                DealLoggedAffixDamage(target, p, dmg, SPELL_SCHOOL_MASK_NATURE, 22577u);
+                if (venomMaxStacks > 0u && venomDurMs > 0u)
+                {
+                    uint8 newStacks = 1u;
+                    {
+                        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                        auto& entry = ObjConfig::UnitPoisonDot[p->GetGUID().GetRawValue()];
+                        if (nowMs < entry.ExpireMs && p->HasAura(2818u))
+                            entry.Stacks = static_cast<uint8>(std::min<uint32>(venomMaxStacks, static_cast<uint32>(entry.Stacks) + 1u));
+                        else
+                            entry.Stacks = 1u;
+                        entry.ExpireMs = nowMs + static_cast<uint64>(venomDurMs);
+                        newStacks = entry.Stacks;
+                    }
+                    target->AddAura(2818u, p);
+                    if (Aura* pAur = p->GetAura(2818u))
+                    {
+                        pAur->SetStackAmount(newStacks);
+                        pAur->SetMaxDuration(static_cast<int32>(venomDurMs));
+                        pAur->SetDuration(static_cast<int32>(venomDurMs));
+                    }
+                }
+            }
+        }
+    }
+
+    if ((affixMask & ObjConfig::BAFX_ARCANEBOUND) != 0)
+    {
+        auto victims = collectCombatEnemiesInRange(arcaneRadius);
+        if (!victims.empty())
+        {
+            target->HandleEmoteCommand(54);
+            target->CastSpell(target, 24085u, true);
+            int32 manaBp = static_cast<int32>(std::clamp<uint32>(arcaneManaPct, 0u, 500u));
+            for (Player* p : victims)
+            {
+                uint32 dmg = std::max<uint32>(1u, static_cast<uint32>(p->GetMaxHealth() * (arcaneExpPct / 100.0)));
+                DealLoggedAffixDamage(target, p, dmg, SPELL_SCHOOL_MASK_ARCANE, 1449u); // Logged as Arcane Explosion
+                if (arcaneManaPct > 0u && arcaneManaDurMs > 0u)
+                {
+                    target->CastCustomSpell(p, 50566u, &manaBp, nullptr, nullptr, true); // Mind Warp (+X% Mana Cost)
+                    if (Aura* mAur = p->GetAura(50566u, target->GetGUID()))
+                    {
+                        mAur->SetMaxDuration(static_cast<int32>(arcaneManaDurMs));
+                        mAur->SetDuration(static_cast<int32>(arcaneManaDurMs));
+                    }
+                }
+            }
         }
     }
 }
@@ -4311,6 +5507,10 @@ static void SchedulePlayerRadarLoop(Player* player)
                     bool anyInCombat = targetAlive && target->IsInCombat();
                     uint8 aliveCouncilCount = 0;
 
+                    // Smart Council Tracking: always follow the CLOSEST living council member!
+                    Creature* closestBoss = targetAlive ? target : nullptr;
+                    float closestDist = closestBoss ? player->GetExactDist2d(closestBoss) : 999999.0f;
+
                     for (ObjectGuid const& pg : partnerGuids)
                     {
                         if (Creature* pc = map->GetCreature(pg))
@@ -4320,13 +5520,20 @@ static void SchedulePlayerRadarLoop(Player* player)
                                 ++aliveCouncilCount;
                                 if (pc->IsInCombat())
                                     anyInCombat = true;
-                                if (!targetAlive)
+                                float d = player->GetExactDist2d(pc);
+                                if (!closestBoss || d < closestDist)
                                 {
-                                    target = pc;
-                                    targetAlive = true;
+                                    closestBoss = pc;
+                                    closestDist = d;
                                 }
                             }
                         }
+                    }
+
+                    if (closestBoss)
+                    {
+                        target = closestBoss;
+                        targetAlive = true;
                     }
 
                     if (!targetAlive)
@@ -4350,19 +5557,24 @@ static void SchedulePlayerRadarLoop(Player* player)
                         {
                             uint32 dist = static_cast<uint32>(player->GetExactDist2d(target));
                             char const* dir = ComputeCompassDir(player->GetPositionX(), player->GetPositionY(), target->GetPositionX(), target->GetPositionY());
+                            uint32 bearingDeg = ComputeBearingDeg(player->GetPositionX(), player->GetPositionY(), target->GetPositionX(), target->GetPositionY());
                             uint32 hpPct = static_cast<uint32>(target->GetHealthPct());
                             uint32 remSec = (expireMs > nowMs) ? static_cast<uint32>((expireMs - nowMs) / 1000ULL) : 0u;
 
                             {
                                 std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
-                                auto& b = ObjConfig::PlayerStates[pGuid].Bounty;
-                                b.TargetGuid    = target->GetGUID();
-                                b.TargetName    = target->GetName();
-                                b.LastDist      = dist;
-                                b.LastDir       = dir;
-                                b.LastHpPct     = hpPct;
-                                b.LastRemSec    = remSec;
-                                b.InCombatGrace = inCombatGrace;
+                                auto& stRef = ObjConfig::PlayerStates[pGuid];
+                                stRef.LastFreeBountyActive = false;
+                                auto& b = stRef.Bounty;
+                                b.TargetGuid     = target->GetGUID();
+                                b.TargetName     = target->GetName();
+                                b.LastDist       = dist;
+                                b.LastDir        = dir;
+                                b.LastBearingDeg = bearingDeg;
+                                b.LastInCombat   = anyInCombat;
+                                b.LastHpPct      = hpPct;
+                                b.LastRemSec     = remSec;
+                                b.InCombatGrace  = inCombatGrace;
                                 if (aliveCouncilCount > 0)
                                     b.CouncilAlive = aliveCouncilCount;
                             }
@@ -4370,14 +5582,97 @@ static void SchedulePlayerRadarLoop(Player* player)
                             if (IsAddonSubscriber(player))
                             {
                                 std::ostringstream oss;
-                                oss << "RADAR|" << dist << "|" << dir << "|" << hpPct << "|" << remSec << "|" << (inCombatGrace ? 1 : 0);
+                                oss << "RADAR|" << dist << "|" << dir << "|" << hpPct << "|" << remSec
+                                    << "|" << (inCombatGrace ? 1 : 0) << "|" << bearingDeg << "|" << (anyInCombat ? 1 : 0)
+                                    << "|" << SanitizePipeText(target->GetName(), 48u);
                                 SendAddonPacket(player, oss.str());
                             }
                         }
                     }
                 }
             }
-            else if (player->IsAlive() && !player->IsInCombat())
+            else
+            {
+                // Smart Free-Bounty Radar: when player has no active personal bounty, detect nearest living world bounty on this map
+                if (IsAddonSubscriber(player))
+                {
+                    Map* map = player->FindMap();
+                    uint32 scanRad = 250u;
+                    bool modAndBountyOn = false;
+                    {
+                        std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+                        modAndBountyOn = ObjConfig::Enable && ObjConfig::BountyEnable;
+                        scanRad = ObjConfig::BountyScanRadius;
+                    }
+
+                    struct FreeCand { ObjectGuid Guid; uint8 Tier; uint8 AffixMask; };
+                    std::vector<FreeCand> activeSnap;
+                    bool prevFreeActive = false;
+                    {
+                        std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                        prevFreeActive = ObjConfig::PlayerStates[pGuid].LastFreeBountyActive;
+                        if (modAndBountyOn && map)
+                        {
+                            activeSnap.reserve(ObjConfig::ActiveBounties.size());
+                            for (auto const& kv : ObjConfig::ActiveBounties)
+                                activeSnap.push_back({ ObjectGuid(kv.first), kv.second.Tier, kv.second.AffixMask });
+                        }
+                    }
+
+                    Creature* nearestFree = nullptr;
+                    float nearestDist = static_cast<float>(std::max<uint32>(200u, scanRad));
+                    uint8 nearestTier = 1u;
+                    uint8 nearestAfx  = 0u;
+
+                    if (map)
+                    {
+                        for (auto const& fc : activeSnap)
+                        {
+                            if (Creature* c = map->GetCreature(fc.Guid))
+                            {
+                                if (c->IsInWorld() && c->IsAlive() && !c->isDead())
+                                {
+                                    float d = player->GetExactDist2d(c);
+                                    if (d <= nearestDist)
+                                    {
+                                        nearestDist = d;
+                                        nearestFree = c;
+                                        nearestTier = fc.Tier;
+                                        nearestAfx  = fc.AffixMask;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (nearestFree)
+                    {
+                        uint32 dist = static_cast<uint32>(nearestDist);
+                        char const* dir = ComputeCompassDir(player->GetPositionX(), player->GetPositionY(), nearestFree->GetPositionX(), nearestFree->GetPositionY());
+                        uint32 bearingDeg = ComputeBearingDeg(player->GetPositionX(), player->GetPositionY(), nearestFree->GetPositionX(), nearestFree->GetPositionY());
+                        uint32 hpPct = static_cast<uint32>(nearestFree->GetHealthPct());
+                        bool inCbt = nearestFree->IsInCombat();
+                        {
+                            std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                            ObjConfig::PlayerStates[pGuid].LastFreeBountyActive = true;
+                        }
+                        std::ostringstream oss;
+                        oss << "FREEBOUNTY|1|" << static_cast<uint32>(nearestTier) << "|" << dist << "|" << dir
+                            << "|" << hpPct << "|" << static_cast<uint32>(nearestAfx) << "|" << bearingDeg
+                            << "|" << (inCbt ? 1 : 0) << "|" << SanitizePipeText(nearestFree->GetName(), 48u);
+                        SendAddonPacket(player, oss.str());
+                    }
+                    else if (prevFreeActive)
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                            ObjConfig::PlayerStates[pGuid].LastFreeBountyActive = false;
+                        }
+                        SendAddonPacket(player, "FREEBOUNTY|0");
+                    }
+                }
+
+                if (player->IsAlive() && !player->IsInCombat())
             {
                 // Optional Periodic World Event Auto-Spawn
                 uint32 autoInt = 0, autoChance = 35;
@@ -4422,11 +5717,12 @@ static void SchedulePlayerRadarLoop(Player* player)
                         }
                     }
                 }
+                }
             }
 
             SchedulePlayerRadarLoop(player);
         }
-    ), player->m_Events.CalculateTime(2000));
+    ), player->m_Events.CalculateTime(1000));
 }
 
 //==================================================================================================
@@ -4505,6 +5801,52 @@ void Global_Scaling_Objectives_WorldScript::OnAfterConfigLoad(bool reload)
         ObjConfig::BountyAffixRewardBonusPct  = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.RewardBonusPct", 25u), 0u, 200u);
         ObjConfig::BountyAffixBonusEmblems    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.BonusEmblems", 1u), 0u, 20u);
 
+        ObjConfig::AffixDispelReapplyDelayMs         = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.DispelReapplyDelayMs", 20000u), 0u, 120000u);
+
+        ObjConfig::AffixThornguardDamageRedPct       = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Thornguard.DamageRedPct", 10u), 0u, 50u);
+        ObjConfig::AffixThornguardReflectPct         = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Thornguard.ReflectPct", 5u), 0u, 100u);
+        ObjConfig::AffixThornguardReflectCapPctHP    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Thornguard.ReflectCapPctHP", 5u), 0u, 50u);
+
+        ObjConfig::AffixShadowveilDurationMs         = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Shadowveil.DurationMs", 3500u), 500u, 30000u);
+        ObjConfig::AffixShadowveilCooldownMs         = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Shadowveil.CooldownMs", 7000u), 1500u, 60000u);
+        ObjConfig::AffixShadowveilDamageRedPct       = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Shadowveil.DamageRedPct", 35u), 0u, 80u);
+        ObjConfig::AffixShadowveilSpellReflectPct    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Shadowveil.SpellReflectPct", 5u), 0u, 100u);
+        ObjConfig::AffixShadowveilReflectCapPctHP    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Shadowveil.ReflectCapPctHP", 5u), 0u, 50u);
+        ObjConfig::AffixShadowveilLashPctHP          = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Affixes.Shadowveil.LashPctHP", 5.0f), 0.0f, 30.0f);
+
+        ObjConfig::AffixFrostbornPulsePctHP          = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Affixes.Frostborn.PulsePctHP", 5.0f), 0.0f, 30.0f);
+        ObjConfig::AffixFrostbornCastSlowPct         = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Frostborn.CastSlowPct", 35u), 0u, 90u);
+        ObjConfig::AffixFrostbornCastSlowDurationMs  = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Frostborn.CastSlowDurationMs", 5000u), 0u, 30000u);
+
+        ObjConfig::AffixStormcallerCharges           = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Stormcaller.Charges", 9u), 1u, 20u);
+        ObjConfig::AffixStormcallerDischargePctHP    = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Affixes.Stormcaller.DischargePctHP", 8.0f), 0.0f, 40.0f);
+        ObjConfig::AffixStormcallerDischargeRadius   = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Affixes.Stormcaller.DischargeRadius", 20.0f), 5.0f, 50.0f);
+        ObjConfig::AffixStormcallerKnockbackYards    = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Affixes.Stormcaller.KnockbackYards", 20.0f), 0.0f, 50.0f);
+        ObjConfig::AffixStormcallerReapplyDelayMs    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Stormcaller.ReapplyDelayMs", 8000u), 0u, 120000u);
+
+        ObjConfig::AffixVenomousSplashPctHP          = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Affixes.Venomous.SplashPctHP", 3.0f), 0.0f, 25.0f);
+        ObjConfig::AffixVenomousPoisonPctPerStack    = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Affixes.Venomous.PoisonPctPerStack", 1.5f), 0.0f, 15.0f);
+        ObjConfig::AffixVenomousMaxStacks            = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Venomous.MaxStacks", 5u), 0u, 15u);
+        ObjConfig::AffixVenomousPoisonDurationMs     = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Venomous.PoisonDurationMs", 10000u), 0u, 60000u);
+        ObjConfig::AffixVenomousArmorRedPct          = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Venomous.ArmorRedPct", 20u), 0u, 80u);
+        ObjConfig::AffixVenomousArmorRedDurationMs   = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Venomous.ArmorRedDurationMs", 8000u), 0u, 60000u);
+
+        ObjConfig::AffixFlameboundNovaPctHP          = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Affixes.Flamebound.NovaPctHP", 6.0f), 0.0f, 30.0f);
+        ObjConfig::AffixFlameboundBurnPctPerTick     = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Affixes.Flamebound.BurnPctPerTick", 3.0f), 0.0f, 20.0f);
+        ObjConfig::AffixFlameboundBurnDurationMs     = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Flamebound.BurnDurationMs", 6000u), 0u, 30000u);
+
+        ObjConfig::AffixArcaneboundExplosionPctHP    = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Affixes.Arcanebound.ExplosionPctHP", 5.0f), 0.0f, 30.0f);
+        ObjConfig::AffixArcaneboundExplosionRadius   = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Affixes.Arcanebound.ExplosionRadius", 20.0f), 5.0f, 50.0f);
+        ObjConfig::AffixArcaneboundManaCostPct       = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Arcanebound.ManaCostPct", 100u), 0u, 500u);
+        ObjConfig::AffixArcaneboundManaCostDurationMs = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Arcanebound.ManaCostDurationMs", 5000u), 0u, 30000u);
+
+        ObjConfig::AffixTidecallerTotemCooldownMs    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Tidecaller.TotemCooldownMs", 20000u), 5000u, 120000u);
+        ObjConfig::AffixTidecallerTotemDurationMs    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Tidecaller.TotemDurationMs", 15000u), 3000u, 60000u);
+        ObjConfig::AffixTidecallerTotemHpPct         = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Tidecaller.TotemHpPct", 10u), 1u, 100u);
+        ObjConfig::AffixTidecallerPulseIntervalMs    = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.Affixes.Tidecaller.PulseIntervalMs", 3000u), 1000u, 15000u);
+        ObjConfig::AffixTidecallerHealPct            = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Affixes.Tidecaller.HealPct", 3.0f), 0.1f, 25.0f);
+        ObjConfig::AffixTidecallerHealRadius         = std::clamp(sConfigMgr->GetOption<float>("GlobalScalingObjectives.Bounty.Affixes.Tidecaller.HealRadius", 40.0f), 10.0f, 100.0f);
+
         ObjConfig::DungeonEnable              = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Dungeon.Enable", true);
         ObjConfig::DungeonTrashCount          = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Dungeon.TrashCount", 20u), 0u, 150u);
         ObjConfig::DungeonBossCount           = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Dungeon.BossCount", 2u), 1u, 20u);
@@ -4514,6 +5856,11 @@ void Global_Scaling_Objectives_WorldScript::OnAfterConfigLoad(bool reload)
         ObjConfig::DailyCount                 = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Daily.Count", 3u), 1u, 3u);
 
         ObjConfig::EmblemItemId               = sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.EmblemItemId", 49426u);
+        ObjConfig::CustomRewardItemId         = std::min<uint32>(999999u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.CustomItem.Id", 0u));
+        ObjConfig::CustomRewardItemCount      = std::min<uint32>(100u,    sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.CustomItem.Count", 1u));
+        ObjConfig::CustomRewardItemChancePct  = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.CustomItem.ChancePct", 100u), 1u, 100u);
+        ObjConfig::CustomRewardItemMode       = std::min<uint32>(1u,      sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.CustomItem.Mode", 0u));
+        ObjConfig::CustomRewardItemScope      = std::min<uint32>(3u,      sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.CustomItem.Scope", 0u));
         ObjConfig::RewardXPEnable             = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Rewards.XP.Enable", true);
         ObjConfig::ZoneGold                   = std::min<uint32>(10000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Zone.Gold", 25u));
         ObjConfig::ZoneEmblems                = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Zone.Emblems", 1u));
@@ -4555,13 +5902,15 @@ void Global_Scaling_Objectives_WorldScript::OnStartup()
 namespace
 {
     thread_local bool s_syncingSharedHp = false;
+    thread_local bool s_inAffixReflect  = false;
 
-    struct SharedHpRecursionGuard
+    struct ScopedBoolGuard
     {
-        explicit SharedHpRecursionGuard(bool& flag) : _flag(flag) { _flag = true; }
-        ~SharedHpRecursionGuard() { _flag = false; }
+        explicit ScopedBoolGuard(bool& flag) : _flag(flag) { _flag = true; }
+        ~ScopedBoolGuard() { _flag = false; }
         bool& _flag;
     };
+    using SharedHpRecursionGuard = ScopedBoolGuard;
 }
 
 void Global_Scaling_Objectives_CreatureScript::OnCreatureRemoveWorld(Creature* creature)
@@ -4851,10 +6200,12 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
     uint64 councilId = 0;
     bool councilShared = false;
     std::string deathYell;
+    std::string killedPresetId;
     std::string councilDisplayName;
     std::vector<ObjConfig::BountyDonorLootDef> donorLoot;
     std::vector<ObjConfig::BountyBonusItemDef> bonusItems;
     std::vector<ObjectGuid> councilPartnersSnapshot;
+    ObjectGuid tideTotemToDespawn;
 
     {
         std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
@@ -4862,13 +6213,15 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
         auto it = ObjConfig::ActiveBounties.find(killedGuidRaw);
         if (it != ObjConfig::ActiveBounties.end())
         {
-            wasBounty       = true;
-            killedTier      = it->second.Tier;
-            killedAffixMask = it->second.AffixMask;
-            deathYell       = it->second.YellDeath;
-            donorLoot       = std::move(it->second.DonorLoot);
-            bonusItems      = std::move(it->second.BonusItems);
-            councilId       = it->second.CouncilGroupId;
+            wasBounty          = true;
+            killedTier         = it->second.Tier;
+            killedAffixMask    = it->second.AffixMask;
+            killedPresetId     = it->second.PresetId;
+            deathYell          = it->second.YellDeath;
+            donorLoot          = std::move(it->second.DonorLoot);
+            bonusItems         = std::move(it->second.BonusItems);
+            councilId          = it->second.CouncilGroupId;
+            tideTotemToDespawn = it->second.TideTotemGuid;
             for (ObjectGuid const& eg : it->second.EscortGuids)
                 ObjConfig::EscortToBossGuid.erase(eg.GetRawValue());
             ObjConfig::ActiveBounties.erase(it);
@@ -4883,6 +6236,8 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
                 councilShared           = itGrp->second.SharedHealth;
                 killedTier              = itGrp->second.Tier;
                 killedAffixMask         = itGrp->second.AffixMask;
+                if (!itGrp->second.PresetId.empty())
+                    killedPresetId      = itGrp->second.PresetId;
                 councilDisplayName      = itGrp->second.DisplayName;
                 councilPartnersSnapshot = itGrp->second.BossGuids;
                 if (!itGrp->second.DonorLoot.empty())
@@ -4890,6 +6245,19 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
                 if (!itGrp->second.BonusItems.empty())
                     bonusItems = itGrp->second.BonusItems;
             }
+        }
+    }
+
+    if (tideTotemToDespawn)
+    {
+        if (Creature* totem = map->GetCreature(tideTotemToDespawn))
+        {
+            if (totem->IsInWorld())
+                totem->DespawnOrUnsummon();
+        }
+        else
+        {
+            ReleaseCarrierByGuid(tideTotemToDespawn.GetRawValue());
         }
     }
 
@@ -5120,8 +6488,15 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
                         labelName += " [" + FormatBountyAffixNames(killedAffixMask) + "]";
 
                     std::string kindLbl = std::string("T") + std::to_string(static_cast<uint32>(tIdx)) + " " + GetTierLabel(tIdx);
-                    AwardObjectiveCompletion(player, kindLbl.c_str(), labelName, tierGold[tIdx], finalEmb, 2, extraMult);
-                    GrantBountyDonorAndBonusLoot(player, donorLoot, bonusItems);
+                    AwardObjectiveCompletion(player, kindLbl.c_str(), labelName, tierGold[tIdx], finalEmb, 2, extraMult, tIdx);
+                    if (IsAddonSubscriber(player))
+                    {
+                        std::ostringstream bOss;
+                        bOss << "BESTIARY|" << SanitizePipeText(killedPresetId, 48u) << "|" << static_cast<uint32>(tIdx)
+                             << "|" << SanitizePipeText(bountyName, 56u);
+                        SendAddonPacket(player, bOss.str());
+                    }
+                    GrantBountyDonorAndBonusLoot(player, donorLoot, bonusItems, tIdx);
                     AdvanceDailyContracts(player, ObjConfig::DAILY_COMPLETE_BOUNTY);
                 }
             }
@@ -5217,7 +6592,7 @@ static bool IsUnitVenomWeakened(Unit const* unit)
 
 void Global_Scaling_Objectives_UnitScript::ModifyMeleeDamage(Unit* target, Unit* attacker, uint32& damage)
 {
-    if (!target || !attacker || damage == 0)
+    if (!target || !attacker || damage == 0 || s_inAffixReflect)
         return;
 
     if (Creature* cVic = target->ToCreature())
@@ -5233,18 +6608,27 @@ void Global_Scaling_Objectives_UnitScript::ModifyMeleeDamage(Unit* target, Unit*
     uint32 tDmg[4] = { 0, 10, 20, 35 };
     uint32 tRed[4] = { 0, 15, 30, 45 };
     bool afxOn = true;
+    uint32 thornRedPct = 10u, thornReflPct = 5u, thornCapPct = 5u;
+    uint32 shadowRedPct = 35u;
+    uint32 venomArmorRedPct = 20u, venomArmorDurMs = 8000u;
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
         if (!ObjConfig::Enable || !ObjConfig::BountyEnable)
             return;
         for (int i = 1; i <= 3; ++i) { tDmg[i] = ObjConfig::TierDmgPct[i]; tRed[i] = ObjConfig::TierRedPct[i]; }
-        afxOn = ObjConfig::BountyAffixesEnable;
+        afxOn            = ObjConfig::BountyAffixesEnable;
+        thornRedPct      = ObjConfig::AffixThornguardDamageRedPct;
+        thornReflPct     = ObjConfig::AffixThornguardReflectPct;
+        thornCapPct      = ObjConfig::AffixThornguardReflectCapPctHP;
+        shadowRedPct     = ObjConfig::AffixShadowveilDamageRedPct;
+        venomArmorRedPct = ObjConfig::AffixVenomousArmorRedPct;
+        venomArmorDurMs  = ObjConfig::AffixVenomousArmorRedDurationMs;
     }
 
     if (afxOn && IsPlayerOwnedOrControlled(attacker) && IsUnitVenomWeakened(attacker))
         damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * 0.88));
 
-    if (Creature const* cAtt = attacker->ToCreature())
+    if (Creature* cAtt = attacker->ToCreature())
     {
         uint8 tier = 1, afxMask = 0;
         bool shroud = false;
@@ -5255,8 +6639,20 @@ void Global_Scaling_Objectives_UnitScript::ModifyMeleeDamage(Unit* target, Unit*
 
             if (afxOn && (afxMask & ObjConfig::BAFX_VENOMOUS) != 0 && IsPlayerOwnedOrControlled(target))
             {
-                std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
-                ObjConfig::UnitVenomUntilMs[target->GetGUID().GetRawValue()] = GetSteadyNowMs() + 4000ULL;
+                {
+                    std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
+                    ObjConfig::UnitVenomUntilMs[target->GetGUID().GetRawValue()] = GetSteadyNowMs() + 4000ULL;
+                }
+                if (venomArmorRedPct > 0u && venomArmorDurMs > 0u && target->IsAlive())
+                {
+                    int32 armorBp = -static_cast<int32>(std::clamp<uint32>(venomArmorRedPct, 1u, 80u));
+                    cAtt->CastCustomSpell(target, 8647u, &armorBp, nullptr, nullptr, true); // Expose Armor (-X% armor)
+                    if (Aura* aAur = target->GetAura(8647u, cAtt->GetGUID()))
+                    {
+                        aAur->SetMaxDuration(static_cast<int32>(venomArmorDurMs));
+                        aAur->SetDuration(static_cast<int32>(venomArmorDurMs));
+                    }
+                }
             }
         }
     }
@@ -5267,40 +6663,59 @@ void Global_Scaling_Objectives_UnitScript::ModifyMeleeDamage(Unit* target, Unit*
         bool shroud = false;
         if (TryGetActiveBountyInfo(cVic, tier, afxMask, shroud))
         {
+            uint32 thornsSpellId = GetThornsSpellForLevel(cVic->GetLevel());
+            bool thornsActive = afxOn && ((afxMask & ObjConfig::BAFX_THORNGUARD) != 0) && cVic->HasAura(thornsSpellId);
+
             double mult = std::max(0.10, 1.0 - static_cast<double>(tRed[tier]) / 100.0);
-            if (afxOn && (afxMask & ObjConfig::BAFX_THORNGUARD) != 0) mult *= 0.90;
-            if (afxOn && shroud) mult *= 0.65;
+            if (thornsActive && thornRedPct > 0u)
+                mult *= std::max(0.10, 1.0 - static_cast<double>(thornRedPct) / 100.0);
+            if (afxOn && shroud && shadowRedPct > 0u)
+                mult *= std::max(0.10, 1.0 - static_cast<double>(shadowRedPct) / 100.0);
 
             if (std::abs(mult - 1.0) > 0.001)
                 damage = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(damage) * mult));
 
-            if (afxOn && (afxMask & ObjConfig::BAFX_THORNGUARD) != 0 && attacker != cVic && attacker->IsAlive())
+            // Configurable physical melee reflect (no double-dipping via s_inAffixReflect, logged under scaled Thorns in Recount)
+            if (thornsActive && thornReflPct > 0u && attacker != cVic && attacker->IsAlive() && IsPlayerOwnedOrControlled(attacker))
             {
-                uint32 rawRefl = static_cast<uint32>(static_cast<double>(damage) * 0.15);
-                uint32 capRefl = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(attacker->GetMaxHealth()) * 0.05));
-                uint32 reflDmg = std::min(rawRefl, capRefl);
-                if (reflDmg > 0)
-                    Unit::DealDamage(cVic, attacker, reflDmg, nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NATURE, nullptr, false);
+                uint32 rawRefl = static_cast<uint32>(static_cast<double>(damage) * (static_cast<double>(thornReflPct) / 100.0));
+                uint32 reflDmg = rawRefl;
+                if (thornCapPct > 0u)
+                {
+                    uint32 capRefl = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(attacker->GetMaxHealth()) * (static_cast<double>(thornCapPct) / 100.0)));
+                    reflDmg = std::min(rawRefl, capRefl);
+                }
+                if (reflDmg > 0u)
+                {
+                    ScopedBoolGuard reflGuard(s_inAffixReflect);
+                    DealLoggedAffixDamage(cVic, attacker, reflDmg, SPELL_SCHOOL_MASK_NATURE, thornsSpellId);
+                }
             }
         }
     }
-	ApplyBountyMaxHitCapUInt(attacker, target, damage);
+    ApplyBountyMaxHitCapUInt(attacker, target, damage);
 }
 
-void Global_Scaling_Objectives_UnitScript::ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const* /*spellInfo*/)
+void Global_Scaling_Objectives_UnitScript::ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const* spellInfo)
 {
-    if (!target || !attacker || damage <= 0)
+    if (!target || !attacker || damage <= 0 || s_inAffixReflect)
         return;
 
     uint32 tDmg[4] = { 0, 10, 20, 35 };
     uint32 tRed[4] = { 0, 15, 30, 45 };
     bool afxOn = true;
+    uint32 thornRedPct = 10u;
+    uint32 shadowRedPct = 35u, shadowReflPct = 5u, shadowCapPct = 5u;
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
         if (!ObjConfig::Enable || !ObjConfig::BountyEnable)
             return;
         for (int i = 1; i <= 3; ++i) { tDmg[i] = ObjConfig::TierDmgPct[i]; tRed[i] = ObjConfig::TierRedPct[i]; }
-        afxOn = ObjConfig::BountyAffixesEnable;
+        afxOn         = ObjConfig::BountyAffixesEnable;
+        thornRedPct   = ObjConfig::AffixThornguardDamageRedPct;
+        shadowRedPct  = ObjConfig::AffixShadowveilDamageRedPct;
+        shadowReflPct = ObjConfig::AffixShadowveilSpellReflectPct;
+        shadowCapPct  = ObjConfig::AffixShadowveilReflectCapPctHP;
     }
 
     if (afxOn && IsPlayerOwnedOrControlled(attacker) && IsUnitVenomWeakened(attacker))
@@ -5319,17 +6734,40 @@ void Global_Scaling_Objectives_UnitScript::ModifySpellDamageTaken(Unit* target, 
                 damage = static_cast<int32>(std::clamp(static_cast<double>(damage) * mult, 1.0, 2100000000.0));
         }
     }
-    if (Creature const* cVic = target->ToCreature())
+    if (Creature* cVic = target->ToCreature())
     {
         uint8 tier = 1, afxMask = 0;
         bool shroud = false;
         if (TryGetActiveBountyInfo(cVic, tier, afxMask, shroud))
         {
+            uint32 thornsSpellId = GetThornsSpellForLevel(cVic->GetLevel());
+            bool thornsActive = afxOn && ((afxMask & ObjConfig::BAFX_THORNGUARD) != 0) && cVic->HasAura(thornsSpellId);
+
             double mult = std::max(0.10, 1.0 - static_cast<double>(tRed[tier]) / 100.0);
-            if (afxOn && (afxMask & ObjConfig::BAFX_THORNGUARD) != 0) mult *= 0.90;
-            if (afxOn && shroud) mult *= 0.65;
+            if (thornsActive && thornRedPct > 0u)
+                mult *= std::max(0.10, 1.0 - static_cast<double>(thornRedPct) / 100.0);
+            if (afxOn && shroud && shadowRedPct > 0u)
+                mult *= std::max(0.10, 1.0 - static_cast<double>(shadowRedPct) / 100.0);
             if (std::abs(mult - 1.0) > 0.001)
                 damage = static_cast<int32>(std::clamp(static_cast<double>(damage) * mult, 1.0, 2100000000.0));
+
+            // Shadowveil: configurable spell reflect during Shadow Shroud (skip pure physical melee spells to avoid overlap with Thornguard)
+            bool isMagicSpell = !spellInfo || ((spellInfo->GetSchoolMask() & SPELL_SCHOOL_MASK_MAGIC) != 0);
+            if (afxOn && shroud && isMagicSpell && shadowReflPct > 0u && attacker != cVic && attacker->IsAlive() && IsPlayerOwnedOrControlled(attacker))
+            {
+                uint32 rawRefl = static_cast<uint32>(static_cast<double>(damage) * (static_cast<double>(shadowReflPct) / 100.0));
+                uint32 reflDmg = rawRefl;
+                if (shadowCapPct > 0u)
+                {
+                    uint32 capRefl = std::max<uint32>(1u, static_cast<uint32>(static_cast<double>(attacker->GetMaxHealth()) * (static_cast<double>(shadowCapPct) / 100.0)));
+                    reflDmg = std::min(rawRefl, capRefl);
+                }
+                if (reflDmg > 0u)
+                {
+                    ScopedBoolGuard reflGuard(s_inAffixReflect);
+                    DealLoggedAffixDamage(cVic, attacker, reflDmg, SPELL_SCHOOL_MASK_SHADOW, 16567u);
+                }
+            }
         }
     }
 
@@ -5340,18 +6778,21 @@ void Global_Scaling_Objectives_UnitScript::ModifySpellDamageTaken(Unit* target, 
 
 void Global_Scaling_Objectives_UnitScript::ModifyPeriodicDamageAurasTick(Unit* target, Unit* attacker, uint32& damage, SpellInfo const* /*spellInfo*/)
 {
-    if (!target || !attacker || damage == 0)
+    if (!target || !attacker || damage == 0 || s_inAffixReflect)
         return;
 
     uint32 tDmg[4] = { 0, 10, 20, 35 };
     uint32 tRed[4] = { 0, 15, 30, 45 };
     bool afxOn = true;
+    uint32 thornRedPct = 10u, shadowRedPct = 35u;
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
         if (!ObjConfig::Enable || !ObjConfig::BountyEnable)
             return;
         for (int i = 1; i <= 3; ++i) { tDmg[i] = ObjConfig::TierDmgPct[i]; tRed[i] = ObjConfig::TierRedPct[i]; }
-        afxOn = ObjConfig::BountyAffixesEnable;
+        afxOn        = ObjConfig::BountyAffixesEnable;
+        thornRedPct  = ObjConfig::AffixThornguardDamageRedPct;
+        shadowRedPct = ObjConfig::AffixShadowveilDamageRedPct;
     }
 
     if (afxOn && IsPlayerOwnedOrControlled(attacker) && IsUnitVenomWeakened(attacker))
@@ -5377,9 +6818,14 @@ void Global_Scaling_Objectives_UnitScript::ModifyPeriodicDamageAurasTick(Unit* t
         bool shroud = false;
         if (TryGetActiveBountyInfo(cVic, tier, afxMask, shroud))
         {
+            uint32 thornsSpellId = GetThornsSpellForLevel(cVic->GetLevel());
+            bool thornsActive = afxOn && ((afxMask & ObjConfig::BAFX_THORNGUARD) != 0) && cVic->HasAura(thornsSpellId);
+
             double mult = std::max(0.10, 1.0 - static_cast<double>(tRed[tier]) / 100.0);
-            if (afxOn && (afxMask & ObjConfig::BAFX_THORNGUARD) != 0) mult *= 0.90;
-            if (afxOn && shroud) mult *= 0.65;
+            if (thornsActive && thornRedPct > 0u)
+                mult *= std::max(0.10, 1.0 - static_cast<double>(thornRedPct) / 100.0);
+            if (afxOn && shroud && shadowRedPct > 0u)
+                mult *= std::max(0.10, 1.0 - static_cast<double>(shadowRedPct) / 100.0);
             if (std::abs(mult - 1.0) > 0.001)
                 damage = static_cast<uint32>(std::clamp(static_cast<double>(damage) * mult, 1.0, 2100000000.0));
         }
@@ -5431,6 +6877,8 @@ void Global_Scaling_Objectives_PlayerScript::OnPlayerLogout(Player* player)
         std::lock_guard<std::mutex> lock(ObjConfig::StateMutex);
         ObjConfig::PlayerStates.erase(guid);
         ObjConfig::UnitVenomUntilMs.erase(guid);
+        ObjConfig::UnitBurnDot.erase(guid);
+        ObjConfig::UnitPoisonDot.erase(guid);
     }
     {
         std::lock_guard<std::mutex> lock(ObjConfig::AddonMutex);
@@ -5532,7 +6980,7 @@ bool global_scaling_objectives_commandscript::HandleInfoCommand(ChatHandler* han
         presetCount = ObjConfig::Presets.size();
     }
 
-    handler->PSendSysMessage("--- Global Scaling Objectives v2.1.1 Info ---");
+    handler->PSendSysMessage("--- Global Scaling Objectives v2.3.0 Info ---");
     handler->PSendSysMessage("Status: {} | Zone: {} | Bounty: {} ({}) | Dun: {} | Raid: {} | Dailies: {}",
         en ? "ENABLED" : "DISABLED", zOn ? "ON" : "OFF", bOn ? "ON" : "OFF",
         mode == 1 ? "TempSummon Nemesis" : "Promote Existing",
@@ -5629,6 +7077,23 @@ bool global_scaling_objectives_commandscript::HandleBountyCommand(ChatHandler* h
         return false;
 
     std::string act = actionArg ? ToLowerCopy(TrimCopy(*actionArg)) : "scan";
+    if (act == "presets" || act == "list")
+    {
+        if (IsAddonSubscriber(player))
+        {
+            SendAddonPresetCatalog(player);
+        }
+        else
+        {
+            size_t cnt = 0;
+            {
+                std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
+                cnt = ObjConfig::Presets.size();
+            }
+            handler->PSendSysMessage("|cff33ccff[Objectives]|r {} active .ini bounty presets loaded (install GlobalScalingObjectivesUI to browse & spawn them via /gsobj).", cnt);
+        }
+        return true;
+    }
     if (act == "clear" || act == "cancel" || act == "off")
     {
         ClearPlayerBounty(player, false);
@@ -5715,8 +7180,11 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
     {
         handler->PSendSysMessage("Usage: .gsobj set <key> [value]");
         handler->PSendSysMessage("Toggles: zone, bounty, bountyaffix, tempsummon, neutral, escorts, ininstances, bossdispelimmune, dungeon, raid, daily, autogen, chat, xp, streak");
-        handler->PSendSysMessage("Bounty/Tiers: bountyrad, maxhitpct, councilpacing, bountyaffixcount, autospawnsec, autospawnchance, t1weight..t3weight, t1dur..t3dur, t1rank..t3rank, t1escrank..t3escrank");
-        handler->PSendSysMessage("Goals/Rewards: zonekills, zoneelites, duntrash, dunboss, raidboss, dailycount, emblemid, zonegold, zoneemb, t1gold, t1emb, t2gold, t2emb, t3gold, t3emb, dungold, dunemb, raidgold, raidemb, dailygold, dailyemb, bountyaffixpct, bountyaffixemb, streakpct, streakmax");
+        handler->PSendSysMessage("Bounty/Tiers: bountyrad, maxhitpct, councilpacing, bountyaffixcount, affixpool, autospawnsec, autospawnchance, t1weight..t3weight, t1dur..t3dur, t1rank..t3rank, t1escrank..t3escrank");
+        handler->PSendSysMessage("Affix Tuning: dispelreapply, thornred, thornrefl, thorncap, shadowdur, shadowcd, shadowred, shadowrefl, shadowcap, shadowlash, frostpulse, frostslow, frostslowdur");
+        handler->PSendSysMessage("Affix Tuning 2: stormcharges, stormdmg, stormrad, stormkb, stormreapply, venomsplash, venomdot, venomstacks, venomdur, venomarmor, venomarmordur");
+        handler->PSendSysMessage("Affix Tuning 3: flamenova, flameburn, flameburndur, arcanedmg, arcanerad, arcanemana, arcanemanadur, tidecd, tidedur, tidehp, tidepulse, tideheal, tiderad");
+        handler->PSendSysMessage("Goals/Rewards: zonekills, zoneelites, duntrash, dunboss, raidboss, dailycount, emblemid, itemid, itemcount, itemchance, itemmode, itemscope, zonegold, zoneemb, t1gold, t1emb, t2gold, t2emb, t3gold, t3emb, dungold, dunemb, raidgold, raidemb, dailygold, dailyemb, bountyaffixpct, bountyaffixemb, streakpct, streakmax");
         return true;
     }
 
@@ -5744,6 +7212,18 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
         catch (...) { return false; }
     };
 
+    auto parseFloat = [&](float minV, float maxV, float& out) -> bool
+    {
+        if (valStr.empty()) return false;
+        try
+        {
+            float p = std::stof(valStr);
+            out = std::clamp(p, minV, maxV);
+            return true;
+        }
+        catch (...) { return false; }
+    };
+
     std::string msg;
     {
         std::unique_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
@@ -5763,6 +7243,17 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
             if (!parseUInt(minV, maxV, v)) { handler->PSendSysMessage("Invalid value ({}-{}).", minV, maxV); return false; }
             field = v;
             msg = std::string(label) + " set to " + std::to_string(v);
+            return true;
+        };
+
+        auto sFloat = [&](float& field, float minV, float maxV, char const* label) -> bool
+        {
+            float v = field;
+            if (!parseFloat(minV, maxV, v)) { handler->PSendSysMessage("Invalid float value ({:.1f}-{:.1f}).", minV, maxV); return false; }
+            field = v;
+            std::ostringstream os;
+            os << std::fixed << std::setprecision(1) << v;
+            msg = std::string(label) + " set to " + os.str();
             return true;
         };
 
@@ -5796,6 +7287,51 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
         else if (key == "maxhitpct")         ok = sUInt(ObjConfig::BountyMaxHitPctHP, 0u, 100u, "Bounty.MaxHitPctHP");
         else if (key == "councilpacing")     ok = sUInt(ObjConfig::BountyCouncilSpellPacingMs, 0u, 15000u, "Bounty.CouncilSpellPacingMs");
         else if (key == "bountyaffixcount")  ok = sUInt(ObjConfig::BountyAffixesCount, 0u, 2u, "Bounty.Affixes.Count");
+        else if (key == "affixpool")
+        {
+            if (valStr.empty()) { handler->PSendSysMessage("Usage: .gsobj set affixpool <all|none|flamebound,frostborn,thornguard,stormcaller,shadowveil,venomous,arcanebound,tidecaller>"); return false; }
+            ObjConfig::BountyAffixesPoolMask = ParseBountyAffixPool(valStr);
+            std::string activeNames = FormatBountyAffixNames(ObjConfig::BountyAffixesPoolMask);
+            msg = std::string("Bounty.Affixes.Pool set to ") + (activeNames.empty() ? "NONE" : activeNames);
+            ok = true;
+        }
+        else if (key == "dispelreapply")     ok = sUInt(ObjConfig::AffixDispelReapplyDelayMs, 0u, 120000u, "Affixes.DispelReapplyDelayMs");
+        else if (key == "thornred")          ok = sUInt(ObjConfig::AffixThornguardDamageRedPct, 0u, 50u, "Thornguard.DamageRedPct");
+        else if (key == "thornrefl")         ok = sUInt(ObjConfig::AffixThornguardReflectPct, 0u, 100u, "Thornguard.ReflectPct");
+        else if (key == "thorncap")          ok = sUInt(ObjConfig::AffixThornguardReflectCapPctHP, 0u, 50u, "Thornguard.ReflectCapPctHP");
+        else if (key == "shadowdur")         ok = sUInt(ObjConfig::AffixShadowveilDurationMs, 500u, 30000u, "Shadowveil.DurationMs");
+        else if (key == "shadowcd")          ok = sUInt(ObjConfig::AffixShadowveilCooldownMs, 1500u, 60000u, "Shadowveil.CooldownMs");
+        else if (key == "shadowred")         ok = sUInt(ObjConfig::AffixShadowveilDamageRedPct, 0u, 80u, "Shadowveil.DamageRedPct");
+        else if (key == "shadowrefl")        ok = sUInt(ObjConfig::AffixShadowveilSpellReflectPct, 0u, 100u, "Shadowveil.SpellReflectPct");
+        else if (key == "shadowcap")         ok = sUInt(ObjConfig::AffixShadowveilReflectCapPctHP, 0u, 50u, "Shadowveil.ReflectCapPctHP");
+        else if (key == "shadowlash")        ok = sFloat(ObjConfig::AffixShadowveilLashPctHP, 0.0f, 30.0f, "Shadowveil.LashPctHP");
+        else if (key == "frostpulse")        ok = sFloat(ObjConfig::AffixFrostbornPulsePctHP, 0.0f, 30.0f, "Frostborn.PulsePctHP");
+        else if (key == "frostslow")         ok = sUInt(ObjConfig::AffixFrostbornCastSlowPct, 0u, 90u, "Frostborn.CastSlowPct");
+        else if (key == "frostslowdur")      ok = sUInt(ObjConfig::AffixFrostbornCastSlowDurationMs, 0u, 30000u, "Frostborn.CastSlowDurationMs");
+        else if (key == "stormcharges")      ok = sUInt(ObjConfig::AffixStormcallerCharges, 1u, 20u, "Stormcaller.Charges");
+        else if (key == "stormdmg")          ok = sFloat(ObjConfig::AffixStormcallerDischargePctHP, 0.0f, 40.0f, "Stormcaller.DischargePctHP");
+        else if (key == "stormrad")          ok = sFloat(ObjConfig::AffixStormcallerDischargeRadius, 5.0f, 50.0f, "Stormcaller.DischargeRadius");
+        else if (key == "stormkb")           ok = sFloat(ObjConfig::AffixStormcallerKnockbackYards, 0.0f, 50.0f, "Stormcaller.KnockbackYards");
+        else if (key == "stormreapply")      ok = sUInt(ObjConfig::AffixStormcallerReapplyDelayMs, 0u, 120000u, "Stormcaller.ReapplyDelayMs");
+        else if (key == "venomsplash")       ok = sFloat(ObjConfig::AffixVenomousSplashPctHP, 0.0f, 25.0f, "Venomous.SplashPctHP");
+        else if (key == "venomdot")          ok = sFloat(ObjConfig::AffixVenomousPoisonPctPerStack, 0.0f, 15.0f, "Venomous.PoisonPctPerStack");
+        else if (key == "venomstacks")       ok = sUInt(ObjConfig::AffixVenomousMaxStacks, 0u, 15u, "Venomous.MaxStacks");
+        else if (key == "venomdur")          ok = sUInt(ObjConfig::AffixVenomousPoisonDurationMs, 0u, 60000u, "Venomous.PoisonDurationMs");
+        else if (key == "venomarmor")        ok = sUInt(ObjConfig::AffixVenomousArmorRedPct, 0u, 80u, "Venomous.ArmorRedPct");
+        else if (key == "venomarmordur")     ok = sUInt(ObjConfig::AffixVenomousArmorRedDurationMs, 0u, 60000u, "Venomous.ArmorRedDurationMs");
+        else if (key == "flamenova")         ok = sFloat(ObjConfig::AffixFlameboundNovaPctHP, 0.0f, 30.0f, "Flamebound.NovaPctHP");
+        else if (key == "flameburn")         ok = sFloat(ObjConfig::AffixFlameboundBurnPctPerTick, 0.0f, 20.0f, "Flamebound.BurnPctPerTick");
+        else if (key == "flameburndur")      ok = sUInt(ObjConfig::AffixFlameboundBurnDurationMs, 0u, 30000u, "Flamebound.BurnDurationMs");
+        else if (key == "arcanedmg")         ok = sFloat(ObjConfig::AffixArcaneboundExplosionPctHP, 0.0f, 30.0f, "Arcanebound.ExplosionPctHP");
+        else if (key == "arcanerad")         ok = sFloat(ObjConfig::AffixArcaneboundExplosionRadius, 5.0f, 50.0f, "Arcanebound.ExplosionRadius");
+        else if (key == "arcanemana")        ok = sUInt(ObjConfig::AffixArcaneboundManaCostPct, 0u, 500u, "Arcanebound.ManaCostPct");
+        else if (key == "arcanemanadur")     ok = sUInt(ObjConfig::AffixArcaneboundManaCostDurationMs, 0u, 30000u, "Arcanebound.ManaCostDurationMs");
+        else if (key == "tidecd")            ok = sUInt(ObjConfig::AffixTidecallerTotemCooldownMs, 5000u, 120000u, "Tidecaller.TotemCooldownMs");
+        else if (key == "tidedur")           ok = sUInt(ObjConfig::AffixTidecallerTotemDurationMs, 3000u, 60000u, "Tidecaller.TotemDurationMs");
+        else if (key == "tidehp")            ok = sUInt(ObjConfig::AffixTidecallerTotemHpPct, 1u, 100u, "Tidecaller.TotemHpPct");
+        else if (key == "tidepulse")         ok = sUInt(ObjConfig::AffixTidecallerPulseIntervalMs, 1000u, 15000u, "Tidecaller.PulseIntervalMs");
+        else if (key == "tideheal")          ok = sFloat(ObjConfig::AffixTidecallerHealPct, 0.1f, 25.0f, "Tidecaller.HealPct");
+        else if (key == "tiderad")           ok = sFloat(ObjConfig::AffixTidecallerHealRadius, 10.0f, 100.0f, "Tidecaller.HealRadius");
         else if (key == "autospawnsec")      ok = sUInt(ObjConfig::BountyAutoSpawnIntervalSec, 0u, 86400u, "Bounty.AutoSpawn.IntervalSec");
         else if (key == "autospawnchance")   ok = sUInt(ObjConfig::BountyAutoSpawnChancePct, 1u, 100u, "Bounty.AutoSpawn.ChancePct");
         else if (key == "t1weight")          ok = sUInt(ObjConfig::TierWeight[1], 0u, 1000u, "Tier1.Weight");
@@ -5815,6 +7351,46 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
         else if (key == "raidboss")          ok = sUInt(ObjConfig::RaidBossCount, 1u, 20u, "Raid.BossCount");
         else if (key == "dailycount")        ok = sUInt(ObjConfig::DailyCount, 1u, 3u, "Daily.Count");
         else if (key == "emblemid")          ok = sUInt(ObjConfig::EmblemItemId, 0u, 999999u, "Rewards.EmblemItemId");
+        else if (key == "itemid")            ok = sUInt(ObjConfig::CustomRewardItemId, 0u, 999999u, "Rewards.CustomItem.Id");
+        else if (key == "itemcount")         ok = sUInt(ObjConfig::CustomRewardItemCount, 0u, 100u, "Rewards.CustomItem.Count");
+        else if (key == "itemchance")        ok = sUInt(ObjConfig::CustomRewardItemChancePct, 1u, 100u, "Rewards.CustomItem.ChancePct");
+        else if (key == "itemmode")
+        {
+            if (valLow.empty() || valLow == "toggle")
+                ObjConfig::CustomRewardItemMode = (ObjConfig::CustomRewardItemMode == 0u) ? 1u : 0u;
+            else if (valLow == "0" || valLow == "add" || valLow == "plus")
+                ObjConfig::CustomRewardItemMode = 0u;
+            else if (valLow == "1" || valLow == "replace")
+                ObjConfig::CustomRewardItemMode = 1u;
+            else
+            {
+                handler->PSendSysMessage("Usage: .gsobj set itemmode <0|1|add|replace|toggle>");
+                return false;
+            }
+            msg = std::string("Rewards.CustomItem.Mode set to ") + (ObjConfig::CustomRewardItemMode == 0u ? "Add alongside Emblem/Badge" : "Replace Emblem/Badge");
+            ok = true;
+        }
+        else if (key == "itemscope")
+        {
+            if (valLow.empty() || valLow == "cycle")
+                ObjConfig::CustomRewardItemScope = (ObjConfig::CustomRewardItemScope + 1u) % 4u;
+            else if (valLow == "0" || valLow == "all")
+                ObjConfig::CustomRewardItemScope = 0u;
+            else if (valLow == "1" || valLow == "bounty" || valLow == "bounties")
+                ObjConfig::CustomRewardItemScope = 1u;
+            else if (valLow == "2" || valLow == "endgame" || valLow == "boss")
+                ObjConfig::CustomRewardItemScope = 2u;
+            else if (valLow == "3" || valLow == "nonbounty" || valLow == "other")
+                ObjConfig::CustomRewardItemScope = 3u;
+            else
+            {
+                handler->PSendSysMessage("Usage: .gsobj set itemscope <0|1|2|3|all|bounties|endgame|nonbounty|cycle>");
+                return false;
+            }
+            static char const* scopeLabels[4] = { "All Objectives", "Bounties Only", "Dungeons / Raids / T3 Only", "Non-Bounty Only (Zone/Dun/Raid/Daily)" };
+            msg = std::string("Rewards.CustomItem.Scope set to ") + scopeLabels[ObjConfig::CustomRewardItemScope];
+            ok = true;
+        }
         else if (key == "zonegold")          ok = sUInt(ObjConfig::ZoneGold, 0u, 10000u, "Zone.Gold");
         else if (key == "zoneemb")           ok = sUInt(ObjConfig::ZoneEmblems, 0u, 100u, "Zone.Emblems");
         else if (key == "t1gold")            ok = sUInt(ObjConfig::TierGold[1], 0u, 10000u, "Bounty.Tier1.Gold");
