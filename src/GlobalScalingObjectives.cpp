@@ -910,7 +910,7 @@ namespace ObjConfig
     uint32 ZoneEliteCount = 4;
     uint32 ZoneEliteChancePct = 25;
 
-    // Bounty Nemesis System (v2.0.0)
+    // Bounty Nemesis System (v2.3.0)
     uint32 BountySpawnMode = 1;            // 0 = Promote Existing Mob, 1 = TempSummon Nemesis Carrier (default)
     bool BountyNeutralUntilAttacked = true;
     bool BountyEscortsEnable = true;
@@ -1006,7 +1006,7 @@ namespace ObjConfig
     uint32 DailyCount = 3;
 
     // Rewards
-    uint32 EmblemItemId = 49426;
+    uint32 EmblemItemId = 0;
     uint32 CustomRewardItemId = 0;         // Optional custom item reward (0 = disabled)
     uint32 CustomRewardItemCount = 1;      // 0 = match objective's Emblem/Badge count, 1-100 = fixed qty
     uint32 CustomRewardItemChancePct = 100; // Drop chance % (1-100)
@@ -1940,7 +1940,7 @@ static uint32 ExportDefaultBountyPresets(std::string const& baseDir, bool forceO
         {
              "community/README_CUSTOM_BOUNTIES.ini",
              R"GSO_README(# ==============================================================================
-#  MOD-GLOBAL-SCALING-OBJECTIVES v2.2.0 - CUSTOM & COMMUNITY BOUNTY GUIDE
+#  MOD-GLOBAL-SCALING-OBJECTIVES v2.3.0 - CUSTOM & COMMUNITY BOUNTY GUIDE
 # ==============================================================================
 #
 #  HOW IT WORKS (100% RAM-Only - ZERO SQL, ZERO MPQ, ZERO Server Restart!)
@@ -1984,15 +1984,17 @@ static uint32 ExportDefaultBountyPresets(std::string const& baseDir, bool forceO
 #  Rank         = 0..4           (optional override: 0=Normal, 1=Elite,
 #                                 2=RareElite, 3=Boss Skull, 4=Rare)
 #  EscortRank   = 0..4           (optional override for this bounty's escorts)
-#  HealthMult   = 0.25..10.0     (optional HP multiplier on top of Tier HealthMod)
+#  HealthMult       = 0.10..10.0 (optional HP multiplier on top of Tier HealthMod)
+#  EscortHealthMult = 0.10..5.0  (optional HP multiplier for this bounty's escorts)
+#  EscortDamageMult = 0.10..5.0  (optional damage multiplier for this bounty's escorts)
 #
-#  --- 2. MULTI-BOSS COUNCILS & SHARED HEALTH (2 TO 5 LINKED BOSSES) ---
+#  --- 2. MULTI-BOSS COUNCILS & SHARED HEALTH (2 TO 10 LINKED BOSSES) ---
 #  SharedHealth = 0 | 1          (1 = linked bosses share a single HP % pool
 #                                 and die together; 0 = independent HP, softened
 #                                 per boss via 1/sqrt(N))
 #  PartnerOnly  = 0 | 1          (1 = section only spawns when linked by another
 #                                 boss's Partner key, never alone)
-#  Partner      = <Format A> OR <Format B>  (up to 4 partners = 5 bosses total)
+#  Partner      = <Format A> OR <Format B>  (up to 9 partners = 10 bosses total)
 #      Format A (Section ID reference - full custom spells/yells per partner):
 #        Partner = Twin_Sister_B, Council_Mage_C
 #      Format B (Inline partner - quick twins/councils in one section):
@@ -2028,10 +2030,10 @@ static uint32 ExportDefaultBountyPresets(std::string const& baseDir, bool forceO
 #      8599  = Enrage (0 35 1 15 1) | 467 = Thorns (0 50 1 54 1)
 #
 #  --- 5. ESCORTS (DOUBLE-RING FORMATION) & EXCLUSIVE PER-GUID LOOT ---
-#  Escorts    = <Count 1-4> <Model> <Scale> <Name|Title>, ...
-#               (Chain multiple packs for 5-10+ mixed guards in 2 neat rings)
+#  Escorts    = <Count 1-25> <Model> <Scale> <Name|Title>, ...
+#               (Chain multiple packs for armies of 10-30+ mixed guards in concentric rings)
 #  DonorLoot  = <DonorEntry> <Chance%> <Rolls>, ...
-#  BonusItems = <ItemID> <Count> <Chance%>, ...
+#  BonusItems = <ItemID> <Count> <Chance%>, ... (Emblems/Badges follow Rewards.EmblemItemId; skipped if 0 or replaced)
 #
 # ==============================================================================
 #  TEMPLATE: SHARED-HEALTH TWIN BOSSES (Copy into community/my_pack.ini)
@@ -3182,7 +3184,7 @@ static void GrantBountyDonorAndBonusLoot(Player* player, std::vector<ObjConfig::
     bool announce = IsChatAnnounceEnabled();
     uint8 playerLvl = player->GetLevel();
 
-    uint32 activeEmblemId = 49426u, customItemId = 0u, customItemMode = 0u, customItemScope = 0u;
+    uint32 activeEmblemId = 0u, customItemId = 0u, customItemMode = 0u, customItemScope = 0u;
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
         activeEmblemId  = ObjConfig::EmblemItemId;
@@ -3359,7 +3361,7 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
         return;
 
     bool announce = true, xpOn = true, streakOn = true;
-    uint32 emblemItemId = 49426, streakBonusPct = 10, streakMax = 5;
+    uint32 emblemItemId = 0, streakBonusPct = 10, streakMax = 5;
     uint32 customItemId = 0, customItemCount = 1, customItemChance = 100, customItemMode = 0, customItemScope = 0;
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
@@ -4166,7 +4168,7 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
     ClearPlayerBounty(player, false);
 
     // -------------------------------------------------------------------------
-    // MODE 1 (DEFAULT): TempSummon Nemesis Carrier + Multi-Boss Councils (2-5) + Escorts
+    // MODE 1 (DEFAULT): TempSummon Nemesis Carrier + Multi-Boss Councils (2-10) + Escorts
     // Strictly NO silent fallback to Mode 0 (reports clear diagnostic error on failure)
     // -------------------------------------------------------------------------
     if (spawnMode == 1)
@@ -4223,7 +4225,7 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
 
         // Multi-boss balancing:
         // - SharedHealth = 1: +15% per extra partner to offset cleave/multi-DoT scaling
-        // - Independent HP  : softened per boss (1 / sqrt(N)) so 2-5 boss councils stay fair
+        // - Independent HP  : softened per boss (1 / sqrt(N)) so 2-10 boss councils stay fair
         float councilHpMult = 1.0f;
         if (isCouncil)
         {
@@ -5855,7 +5857,7 @@ void Global_Scaling_Objectives_WorldScript::OnAfterConfigLoad(bool reload)
         ObjConfig::DailyEnable                = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Daily.Enable", true);
         ObjConfig::DailyCount                 = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Daily.Count", 3u), 1u, 3u);
 
-        ObjConfig::EmblemItemId               = sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.EmblemItemId", 49426u);
+        ObjConfig::EmblemItemId               = sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.EmblemItemId", 0u);
         ObjConfig::CustomRewardItemId         = std::min<uint32>(999999u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.CustomItem.Id", 0u));
         ObjConfig::CustomRewardItemCount      = std::min<uint32>(100u,    sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.CustomItem.Count", 1u));
         ObjConfig::CustomRewardItemChancePct  = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.CustomItem.ChancePct", 100u), 1u, 100u);
@@ -6956,7 +6958,7 @@ Acore::ChatCommands::ChatCommandTable global_scaling_objectives_commandscript::G
 bool global_scaling_objectives_commandscript::HandleInfoCommand(ChatHandler* handler)
 {
     bool en, zOn, bOn, bAfxOn, dOn, rOn, daOn, stOn, neut, esc, instAllow;
-    uint32 embId, stPct, stMax, bAfxCnt, mode, autoInt;
+    uint32 embId, customId, stPct, stMax, bAfxCnt, mode, autoInt;
     size_t presetCount;
     {
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
@@ -6974,6 +6976,7 @@ bool global_scaling_objectives_commandscript::HandleInfoCommand(ChatHandler* han
         rOn         = ObjConfig::RaidEnable;
         daOn        = ObjConfig::DailyEnable;
         embId       = ObjConfig::EmblemItemId;
+        customId    = ObjConfig::CustomRewardItemId;
         stOn        = ObjConfig::StreakEnable;
         stPct       = ObjConfig::StreakBonusPct;
         stMax       = ObjConfig::StreakMax;
@@ -6988,8 +6991,8 @@ bool global_scaling_objectives_commandscript::HandleInfoCommand(ChatHandler* han
     handler->PSendSysMessage("Bounties -> Presets: {} | Neutral: {} | Escorts: {} | InInstances: {} | Affixes: {} (x{}) | AutoSpawn: {}s",
         presetCount, neut ? "YES" : "NO", esc ? "YES" : "NO", instAllow ? "YES" : "NO",
         bAfxOn ? "ON" : "OFF", bAfxCnt, autoInt);
-    handler->PSendSysMessage("Rewards -> Emblem ItemID: {} | Streak Bonus: {} (+{}% per stack, max {})",
-        embId, stOn ? "ON" : "OFF", stPct, stMax);
+    handler->PSendSysMessage("Rewards -> Emblem ItemID: {} | Custom ItemID: {} | Streak Bonus: {} (+{}% per stack, max {})",
+        embId, customId, stOn ? "ON" : "OFF", stPct, stMax);
     return true;
 }
 
