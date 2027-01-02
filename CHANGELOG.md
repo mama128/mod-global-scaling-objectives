@@ -4,6 +4,26 @@ All notable changes to **`mod-global-scaling-objectives`** are documented in thi
 
 ---
 
+## [v2.3.1] - 2027-01-02 — Dungeon/Raid Split, 700+ Bounty Presets, Full `.conf.dist` Sync & AzerothCore `WorldConfig.h` Compatibility
+
+### Added
+- **15 Brand-New Varied Community `.ini` Packs (+60 Playable Presets -> 703 Total Across 158 `.ini` Files):**
+  - Covers Wild West Outlaws (`wild_west_outlaws_and_frontier.ini`), Ghost Ship Pirates (`pirates_of_the_high_seas_and_ghost_ships.ini`), Feudal Samurai & Yokai (`feudal_samurai_shogunate_and_yokai.ini`), Steampunk Clockwork (`steampunk_clockwork_expedition.ini`), Egyptian Pharaohs (`egyptian_sand_dynasty_and_pharaohs.ini`), Norse Ragnarok (`norse_ragnarok_and_valhalla_trials.ini`), Celtic Fae & Drust Witchcraft (`celtic_fae_and_drust_witchcraft.ini`), Gladiators (`gladiators_of_the_blood_sands.ini`), Mad Alchemists (`mad_alchemists_and_plague_apothecaries.ini`), Arctic Terrors (`frozen_expedition_and_arctic_terrors.ini`), Desert Nomads (`desert_caravan_and_nomad_raiders.ini`), Gothic Vampires & Gargoyles (`gothic_vampire_castle_and_gargoyles.ini`), Void Astronomy (`void_astronomy_and_star_eaters.ini`), Tavern Brawlers (`tavern_brawlers_and_kitchen_nightmares.ini`), and Ancient Jungle Temples (`ancient_jungle_temples_and_idols.ini`) — adding `15 T1`, `23 T2`, and `22 T3` playable encounters (`137` new sections total, zero duplicate IDs).
+- **Independent Dungeon & Raid Settings:**
+  - Split `Bounty.AllowInInstances` into **`Bounty.AllowInDungeons = 0`** and **`Bounty.AllowInRaids = 0`** (legacy `AllowInInstances` remains supported as a fallback default, and `.gsobj set ininstances` toggles both).
+  - Added **`Raid.TrashCount = 0`** (`0`–`200`, `0` = bosses only, live RAM `.gsobj set raidtrash <N>`) to configure Raid trash independently from `Dungeon.TrashCount`.
+  - Extended **`Rewards.CustomItem.Scope`** with **`4 = Dungeons Only`** and **`5 = Raids Only`** (`statBucket` `3` vs `5`, live `.gsobj set itemscope <dungeons|raids>`).
+  - Updated `GlobalScalingObjectivesUI` Tab 3 (`Config`) with side-by-side **`In Dungeons`** and **`In Raids`** toggles, **`Raid Trash` / `Raid Bosses`**, and **`Zone Elites`**, and updated `SchedulePlayerRadarLoop` to skip auto-spawn creature scanning inside Dungeons or Raids when disabled for that environment.
+- **Custom `.ini` Safety Recommendation in `README.md` & Embedded `README_CUSTOM_BOUNTIES.ini`:**
+  - Prominently advises users not to add custom presets inside uploader-provided `.ini` files (which may be overwritten on future pack updates) and instead create brand-new `.ini` files with unique filenames, unique `[Section_ID]` headers, and distinct titles.
+
+### Fixed & Changed
+- **AzerothCore `WorldConfig.h` Compatibility:** Added guarded `#if __has_include("WorldConfig.h")` include after `World.h` in `src/GlobalScalingObjectives.cpp`.
+- **Complete `.conf.dist` Parity:** Added all 24 missing v2.3.0/v2.3.1 config keys (`Bounty.AllowInCities`, `Bounty.Weather.*`, `Bounty.CameraShake.*`, `Rewards.*.XPPct`, `Rewards.XP.*`) and Silvermoon/Exodar in `ExcludedZones` to `conf/mod_global_scaling_objectives.conf.dist` with zero inline `#` comments.
+- **Version Bump (`v2.3.1`):** Updated version labels in `GlobalScalingObjectives.cpp`, `GlobalScalingObjectivesUI.lua`, `GlobalScalingObjectivesUI.toc`, and `mod_global_scaling_objectives.conf.dist`.
+
+---
+
 ## [v2.3.0] - 2027-01-02 — Preset Browser & Bestiary, Smooth Weather & Camera Shake FX, Configurable XP Bonuses, City Protection, VMAP Spawner, Custom Item Rewards & 640+ `.ini` Presets
 
 ### Added

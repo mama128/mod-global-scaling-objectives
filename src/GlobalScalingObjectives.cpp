@@ -1,6 +1,6 @@
 /*
  * Copyright (C) 2016-2026 AzerothCore <http://www.azerothcore.org/>
- * Licensed under the AGPL v3 license.
+ * Licensed under the AGPL v3 licenrse.
  */
 
 #include "GlobalScalingObjectives.hpp"
@@ -26,6 +26,9 @@
 #include "ObjectAccessor.h"
 #include "Random.h"
 #include "World.h"
+#if __has_include("WorldConfig.h")
+#include "WorldConfig.h"
+#endif
 #include "DBCStores.h"
 #include "SharedDefines.h"
 #include <algorithm>
@@ -1015,11 +1018,12 @@ namespace ObjConfig
     uint32 ZoneEliteCount = 4;
     uint32 ZoneEliteChancePct = 25;
 
-    // Bounty Nemesis System (v2.3.0)
+    // Bounty Nemesis System (v2.3.1)
     uint32 BountySpawnMode = 1;            // 0 = Promote Existing Mob, 1 = TempSummon Nemesis Carrier (default)
     bool BountyNeutralUntilAttacked = true;
     bool BountyEscortsEnable = true;
-    bool BountyAllowInInstances = false;   // Optional neutral Intruder Lieutenant in Dungeons/Raids (OFF by default)
+    bool BountyAllowInDungeons = false;    // Optional neutral Intruder Bounty inside Dungeons (OFF by default)
+    bool BountyAllowInRaids = false;       // Optional neutral Intruder Bounty inside Raids (OFF by default)
     bool BountyAllowInCities = false;      // Protect capitals, cities, towns & sanctuaries from spawns (OFF by default)
     bool BountyWorldAnnounceT3 = true;
 	bool BountyLogPoolExhausted = true;
@@ -1137,6 +1141,7 @@ namespace ObjConfig
     // Instance & Daily goals
     uint32 DungeonTrashCount = 20;
     uint32 DungeonBossCount = 2;
+    uint32 RaidTrashCount = 0;
     uint32 RaidBossCount = 3;
     uint32 DailyCount = 3;
 
@@ -1146,7 +1151,7 @@ namespace ObjConfig
     uint32 CustomRewardItemCount = 1;      // 0 = match objective's Emblem/Badge count, 1-100 = fixed qty
     uint32 CustomRewardItemChancePct = 100; // Drop chance % (1-100)
     uint32 CustomRewardItemMode = 0;       // 0 = Add alongside Emblem/Badge, 1 = Replace Emblem/Badge
-    uint32 CustomRewardItemScope = 0;      // 0 = All Objectives, 1 = Bounties Only, 2 = Dungeons/Raids/T3 Only, 3 = Non-Bounty Only
+    uint32 CustomRewardItemScope = 0;      // 0 = All, 1 = Bounties, 2 = Dun/Raid/T3, 3 = Non-Bounty, 4 = Dungeons Only, 5 = Raids Only
     bool RewardXPEnable = true;
     uint32 ZoneGold = 25;
     uint32 ZoneEmblems = 1;
@@ -2092,8 +2097,16 @@ static uint32 ExportDefaultBountyPresets(std::string const& baseDir, bool forceO
         {
              "community/README_CUSTOM_BOUNTIES.ini",
              R"GSO_README(# ==============================================================================
-#  MOD-GLOBAL-SCALING-OBJECTIVES v2.3.0 - CUSTOM & COMMUNITY BOUNTY GUIDE
+#  MOD-GLOBAL-SCALING-OBJECTIVES v2.3.1 - CUSTOM & COMMUNITY BOUNTY GUIDE
 # ==============================================================================
+#
+#  IMPORTANT - DO NOT EDIT UPLOADER-PROVIDED .INI FILES!
+#  -----------------------------------------------------
+#  Avoid adding custom presets inside .ini files shipped with the repository
+#  (vanilla/, tbc/, wotlk/, or included community/ packs): future updates may
+#  overwrite those files and erase your edits. Always create brand-new .ini
+#  files with unique filenames (e.g. community/my_custom_pack.ini), unique
+#  [Section_ID] headers, and distinct boss names/titles.
 #
 #  HOW IT WORKS (100% RAM-Only - ZERO SQL, ZERO MPQ, ZERO Server Restart!)
 #  -----------------------------------------------------------------------
@@ -2666,14 +2679,15 @@ static void SendAddonConfigSync(Player* player)
              << ObjConfig::BountySpawnMode << "|"
              << (ObjConfig::BountyNeutralUntilAttacked ? 1 : 0) << "|"
              << (ObjConfig::BountyEscortsEnable ? 1 : 0) << "|"
-             << (ObjConfig::BountyAllowInInstances ? 1 : 0) << "|"
+             << (ObjConfig::BountyAllowInDungeons ? 1 : 0) << "|"
              << ObjConfig::BountyAutoSpawnIntervalSec << "|"
              << ObjConfig::BountyAutoSpawnChancePct << "|"
              << (isAdmin ? 1 : 0) << "|"
              << (ObjConfig::BountyAffixesEnable ? 1 : 0) << "|"
              << ObjConfig::BountyAffixesCount << "|"
              << static_cast<uint32>(ObjConfig::BountyAffixesPoolMask) << "|"
-             << (ObjConfig::BountyAllowInCities ? 1 : 0);
+             << (ObjConfig::BountyAllowInCities ? 1 : 0) << "|"
+             << (ObjConfig::BountyAllowInRaids ? 1 : 0);
 
         oss2 << "CFG2|"
              << ObjConfig::EmblemItemId << "|"
@@ -2703,7 +2717,8 @@ static void SendAddonConfigSync(Player* player)
              << ObjConfig::TierDurationSec[1] << "|" << ObjConfig::TierDurationSec[2] << "|" << ObjConfig::TierDurationSec[3] << "|"
              << ObjConfig::DungeonTrashCount << "|" << ObjConfig::DungeonBossCount << "|"
              << ObjConfig::RaidBossCount << "|" << ObjConfig::DailyCount << "|"
-             << t1Cnt << "|" << t2Cnt << "|" << t3Cnt;
+             << t1Cnt << "|" << t2Cnt << "|" << t3Cnt << "|"
+             << ObjConfig::RaidTrashCount;
 
         oss4 << "CFG4|"
              << ObjConfig::AffixThornguardReflectPct << "|"
@@ -3915,7 +3930,7 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
         ++st.TotalCompleted;
         if (statBucket == 1) ++st.TotalZoneDone;
         else if (statBucket == 2) ++st.TotalBountiesDone;
-        else if (statBucket == 3) ++st.TotalInstancesDone;
+        else if (statBucket == 3 || statBucket == 5) ++st.TotalInstancesDone;
         else if (statBucket == 4) ++st.TotalDailiesDone;
         if (xpOn && belowMaxLvl && xpBuffPctCfg > 0u && xpBuffDurSecCfg > 0u)
         {
@@ -3948,7 +3963,7 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
     {
         if (QuestXPEntry const* xpEntry = sQuestXPStore.LookupEntry(player->GetLevel()))
         {
-            uint32 diffIdx = (statBucket == 3) ? 6u : ((statBucket == 2) ? 5u : 4u);
+            uint32 diffIdx = (statBucket == 3 || statBucket == 5) ? 6u : ((statBucket == 2) ? 5u : 4u);
             uint32 baseXp = xpEntry->Exp[diffIdx];
             if (baseXp > 0)
             {
@@ -3966,8 +3981,10 @@ static void AwardObjectiveCompletion(Player* player, char const* kindLabel, std:
 
     bool customScopeMatch = (customItemScope == 0u) ||
                             (customItemScope == 1u && statBucket == 2u) ||
-                            (customItemScope == 2u && (statBucket == 3u || (statBucket == 2u && bountyTier >= 3u))) ||
-                            (customItemScope == 3u && statBucket != 2u);
+                            (customItemScope == 2u && (statBucket == 3u || statBucket == 5u || (statBucket == 2u && bountyTier >= 3u))) ||
+                            (customItemScope == 3u && statBucket != 2u) ||
+                            (customItemScope == 4u && statBucket == 3u) ||
+                            (customItemScope == 5u && statBucket == 5u);
     ItemTemplate const* customProto = (customItemId > 0u && customScopeMatch) ? sObjectMgr->GetItemTemplate(customItemId) : nullptr;
     bool replaceEmblem = (customProto != nullptr) && (customItemMode == 1u);
 
@@ -4701,7 +4718,7 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
     uint32 mapId = map->GetId();
     uint32 zoneId = player->GetZoneId();
 
-    bool modOn = false, bountyOn = false, allowInst = false, allowCities = false, afxOn = true, defaultNeutral = true, escortsOn = true, worldAnnT3 = true;
+    bool modOn = false, bountyOn = false, allowDun = false, allowRaid = false, allowCities = false, afxOn = true, defaultNeutral = true, escortsOn = true, worldAnnT3 = true;
     uint32 spawnMode = 1, scanRadius = 250, fallbackAuraId = 46231, afxCount = 1;
     uint8 afxPool = ObjConfig::BAFX_ALL_MASK;
     uint32 tierDur[4]    = { 0, 480, 600, 900 };
@@ -4714,7 +4731,8 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
         modOn          = ObjConfig::Enable;
         bountyOn       = ObjConfig::BountyEnable && (ObjConfig::ExcludedMaps.count(mapId) == 0);
-        allowInst      = ObjConfig::BountyAllowInInstances;
+        allowDun       = ObjConfig::BountyAllowInDungeons;
+        allowRaid      = ObjConfig::BountyAllowInRaids;
         allowCities    = ObjConfig::BountyAllowInCities;
         spawnMode      = ObjConfig::BountySpawnMode;
         defaultNeutral = ObjConfig::BountyNeutralUntilAttacked;
@@ -4738,10 +4756,16 @@ static bool TryStartBountyForPlayer(Player* player, bool notifyIfNone, uint8 req
     if (!modOn || !bountyOn)
         return false;
 
-    if ((isDun || isRaid) && !allowInst)
+    if (isDun && !allowDun)
     {
         if (notifyIfNone && player->GetSession())
-            ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r Instance Bounties are disabled (enable 'In Dun/Rd' in /gsobj config).");
+            ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r Dungeon Bounties are disabled (enable 'In Dun' in /gsobj config or '.gsobj set indungeons on').");
+        return false;
+    }
+    if (isRaid && !allowRaid)
+    {
+        if (notifyIfNone && player->GetSession())
+            ChatHandler(player->GetSession()).PSendSysMessage("|cff33ccff[Objectives]|r Raid Bounties are disabled (enable 'In Raid' in /gsobj config or '.gsobj set inraids on').");
         return false;
     }
 
@@ -5394,7 +5418,7 @@ static void TryStartInstanceObjectiveForPlayer(Player* player)
         std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
         modOn       = ObjConfig::Enable && (ObjConfig::ExcludedMaps.count(mapId) == 0);
         enabledHere = modOn && (isRaid ? ObjConfig::RaidEnable : ObjConfig::DungeonEnable);
-        trashGoal   = isRaid ? 0u : ObjConfig::DungeonTrashCount;
+        trashGoal   = isRaid ? ObjConfig::RaidTrashCount : ObjConfig::DungeonTrashCount;
         bossGoal    = isRaid ? ObjConfig::RaidBossCount : ObjConfig::DungeonBossCount;
     }
 
@@ -6274,20 +6298,26 @@ static void SchedulePlayerRadarLoop(Player* player)
             {
                 // Optional Periodic World Event Auto-Spawn
                 uint32 autoInt = 0, autoChance = 35;
-                bool exclZone = false, allowCities = false;
+                bool exclZone = false, allowCities = false, allowDunAuto = false, allowRaidAuto = false;
                 {
                     std::shared_lock<std::shared_mutex> cfgLock(ObjConfig::ConfigMutex);
                     if (ObjConfig::Enable && ObjConfig::BountyEnable)
                     {
-                        autoInt     = ObjConfig::BountyAutoSpawnIntervalSec;
-                        autoChance  = ObjConfig::BountyAutoSpawnChancePct;
-                        allowCities = ObjConfig::BountyAllowInCities;
-                        exclZone    = (ObjConfig::ExcludedZones.count(player->GetZoneId()) > 0) ||
-                                      (ObjConfig::ExcludedZones.count(player->GetAreaId()) > 0);
+                        autoInt       = ObjConfig::BountyAutoSpawnIntervalSec;
+                        autoChance    = ObjConfig::BountyAutoSpawnChancePct;
+                        allowCities   = ObjConfig::BountyAllowInCities;
+                        allowDunAuto  = ObjConfig::BountyAllowInDungeons;
+                        allowRaidAuto = ObjConfig::BountyAllowInRaids;
+                        exclZone      = (ObjConfig::ExcludedZones.count(player->GetZoneId()) > 0) ||
+                                        (ObjConfig::ExcludedZones.count(player->GetAreaId()) > 0);
                     }
                 }
 
-                if (autoInt > 0 && !exclZone && (allowCities || !IsPlayerInProtectedCityOrSanctuary(player)))
+                bool autoDun = false, autoRaid = false, autoBG = false;
+                GetMapEnv(player->FindMap(), autoDun, autoRaid, autoBG);
+                bool envAllowedAuto = !autoBG && (!autoDun || allowDunAuto) && (!autoRaid || allowRaidAuto);
+
+                if (autoInt > 0 && envAllowedAuto && !exclZone && (autoDun || autoRaid || allowCities || !IsPlayerInProtectedCityOrSanctuary(player)))
                 {
                     if (nextAutoMs == 0)
                     {
@@ -6350,7 +6380,9 @@ void Global_Scaling_Objectives_WorldScript::OnAfterConfigLoad(bool reload)
         ObjConfig::BountySpawnMode            = std::min<uint32>(1u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.SpawnMode", 1u));
         ObjConfig::BountyNeutralUntilAttacked = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.NeutralUntilAttacked", true);
         ObjConfig::BountyEscortsEnable        = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.Escorts.Enable", true);
-        ObjConfig::BountyAllowInInstances     = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.AllowInInstances", false);
+        bool legacyAllowInst                  = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.AllowInInstances", false);
+        ObjConfig::BountyAllowInDungeons      = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.AllowInDungeons", legacyAllowInst);
+        ObjConfig::BountyAllowInRaids         = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.AllowInRaids", legacyAllowInst);
         ObjConfig::BountyAllowInCities        = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.AllowInCities", false);
         ObjConfig::BountyWorldAnnounceT3      = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Bounty.Tier3.WorldAnnounce", true);
         ObjConfig::BountyScanRadius           = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Bounty.ScanRadius", 250u), 50u, 500u);
@@ -6467,6 +6499,7 @@ void Global_Scaling_Objectives_WorldScript::OnAfterConfigLoad(bool reload)
         ObjConfig::DungeonTrashCount          = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Dungeon.TrashCount", 20u), 0u, 150u);
         ObjConfig::DungeonBossCount           = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Dungeon.BossCount", 2u), 1u, 20u);
         ObjConfig::RaidEnable                 = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Raid.Enable", true);
+        ObjConfig::RaidTrashCount             = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Raid.TrashCount", 0u), 0u, 200u);
         ObjConfig::RaidBossCount              = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Raid.BossCount", 3u), 1u, 20u);
         ObjConfig::DailyEnable                = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Daily.Enable", true);
         ObjConfig::DailyCount                 = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Daily.Count", 3u), 1u, 3u);
@@ -6476,7 +6509,7 @@ void Global_Scaling_Objectives_WorldScript::OnAfterConfigLoad(bool reload)
         ObjConfig::CustomRewardItemCount      = std::min<uint32>(100u,    sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.CustomItem.Count", 1u));
         ObjConfig::CustomRewardItemChancePct  = std::clamp<uint32>(sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.CustomItem.ChancePct", 100u), 1u, 100u);
         ObjConfig::CustomRewardItemMode       = std::min<uint32>(1u,      sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.CustomItem.Mode", 0u));
-        ObjConfig::CustomRewardItemScope      = std::min<uint32>(3u,      sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.CustomItem.Scope", 0u));
+        ObjConfig::CustomRewardItemScope      = std::min<uint32>(5u,      sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.CustomItem.Scope", 0u));
         ObjConfig::RewardXPEnable             = sConfigMgr->GetOption<bool>("GlobalScalingObjectives.Rewards.XP.Enable", true);
         ObjConfig::ZoneGold                   = std::min<uint32>(10000u, sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Zone.Gold", 25u));
         ObjConfig::ZoneEmblems                = std::min<uint32>(100u,   sConfigMgr->GetOption<uint32>("GlobalScalingObjectives.Rewards.Zone.Emblems", 1u));
@@ -7161,7 +7194,7 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
                     {
                         if (inst.BossProgress < inst.BossGoal) ++inst.BossProgress;
                     }
-                    else if (!inst.IsRaid && !wasBounty && inst.TrashProgress < inst.TrashGoal)
+                    else if (!wasBounty && inst.TrashProgress < inst.TrashGoal)
                     {
                         ++inst.TrashProgress;
                     }
@@ -7178,7 +7211,7 @@ void Global_Scaling_Objectives_UnitScript::OnUnitDeath(Unit* unit, Unit* killer)
             if (instCompletedNow)
                 AwardObjectiveCompletion(player, wasRaid ? "Raid Objective" : "Dungeon Objective",
                     wasRaid ? "Raid Conquest" : "Dungeon Expedition",
-                    wasRaid ? raidGold : dunGold, wasRaid ? raidEmb : dunEmb, 3, 1.0f, 0, wasRaid ? raidXp : dunXp);
+                    wasRaid ? raidGold : dunGold, wasRaid ? raidEmb : dunEmb, wasRaid ? 5u : 3u, 1.0f, 0, wasRaid ? raidXp : dunXp);
         }
 
         // 4. Daily Contracts
@@ -7665,7 +7698,7 @@ Acore::ChatCommands::ChatCommandTable global_scaling_objectives_commandscript::G
 
 bool global_scaling_objectives_commandscript::HandleInfoCommand(ChatHandler* handler)
 {
-    bool en, zOn, bOn, bAfxOn, dOn, rOn, daOn, stOn, neut, esc, instAllow, cityAllow, wOn, shOn, xpOn;
+    bool en, zOn, bOn, bAfxOn, dOn, rOn, daOn, stOn, neut, esc, dunAllow, raidAllow, cityAllow, wOn, shOn, xpOn;
     uint32 embId, customId, stPct, stMax, bAfxCnt, mode, autoInt, wIn, wOut, shPct, shEv, ksXp, bkXp, bfXp, bfDur;
     size_t presetCount;
     {
@@ -7676,7 +7709,8 @@ bool global_scaling_objectives_commandscript::HandleInfoCommand(ChatHandler* han
         mode        = ObjConfig::BountySpawnMode;
         neut        = ObjConfig::BountyNeutralUntilAttacked;
         esc         = ObjConfig::BountyEscortsEnable;
-        instAllow   = ObjConfig::BountyAllowInInstances;
+        dunAllow    = ObjConfig::BountyAllowInDungeons;
+        raidAllow   = ObjConfig::BountyAllowInRaids;
         cityAllow   = ObjConfig::BountyAllowInCities;
         wOn         = ObjConfig::BountyWeatherEnable;
         wIn         = ObjConfig::BountyWeatherFadeInSec;
@@ -7703,13 +7737,13 @@ bool global_scaling_objectives_commandscript::HandleInfoCommand(ChatHandler* han
         presetCount = ObjConfig::Presets.size();
     }
 
-    handler->PSendSysMessage("--- Global Scaling Objectives v2.3.0 Info ---");
+    handler->PSendSysMessage("--- Global Scaling Objectives v2.3.1 Info ---");
     handler->PSendSysMessage("Status: {} | Zone: {} | Bounty: {} ({}) | Dun: {} | Raid: {} | Dailies: {}",
         en ? "ENABLED" : "DISABLED", zOn ? "ON" : "OFF", bOn ? "ON" : "OFF",
         mode == 1 ? "TempSummon Nemesis" : "Promote Existing",
         dOn ? "ON" : "OFF", rOn ? "ON" : "OFF", daOn ? "ON" : "OFF");
-    handler->PSendSysMessage("Bounties -> Presets: {} | Neutral: {} | Escorts: {} | InCities: {} | InInstances: {} | Affixes: {} (x{}) | AutoSpawn: {}s",
-        presetCount, neut ? "YES" : "NO", esc ? "YES" : "NO", cityAllow ? "YES" : "NO", instAllow ? "YES" : "NO",
+    handler->PSendSysMessage("Bounties -> Presets: {} | Neutral: {} | Escorts: {} | InCities: {} | InDun: {} | InRaid: {} | Affixes: {} (x{}) | AutoSpawn: {}s",
+        presetCount, neut ? "YES" : "NO", esc ? "YES" : "NO", cityAllow ? "YES" : "NO", dunAllow ? "YES" : "NO", raidAllow ? "YES" : "NO",
         bAfxOn ? "ON" : "OFF", bAfxCnt, autoInt);
     handler->PSendSysMessage("Atmosphere -> Weather: {} (In {}s / Out {}s) | CamShake: {} ({}%, Events mask {})",
         wOn ? "ON" : "OFF", wIn, wOut, shOn ? "ON" : "OFF", shPct, shEv);
@@ -7906,13 +7940,13 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
     if (!keyArg)
     {
         handler->PSendSysMessage("Usage: .gsobj set <key> [value]");
-        handler->PSendSysMessage("Toggles: zone, bounty, bountyaffix, tempsummon, neutral, escorts, incities, ininstances, bossdispelimmune, weather, shake, shaket3, dungeon, raid, daily, autogen, chat, xp, streak");
+        handler->PSendSysMessage("Toggles: zone, bounty, bountyaffix, tempsummon, neutral, escorts, incities, indungeons, inraids, bossdispelimmune, weather, shake, shaket3, dungeon, raid, daily, autogen, chat, xp, streak");
         handler->PSendSysMessage("Atmosphere FX: weatherin, weatherout, weathersteps, weatherpct, weatherrad, shakepct, shakedur, shakepulses, shakeevents, testshake [pct], testweather [1|2|3|86|0]");
         handler->PSendSysMessage("Bounty/Tiers: bountyrad, maxhitpct, councilpacing, bountyaffixcount, affixpool, autospawnsec, autospawnchance, t1weight..t3weight, t1dur..t3dur, t1rank..t3rank, t1escrank..t3escrank");
         handler->PSendSysMessage("Affix Tuning: dispelreapply, thornred, thornrefl, thorncap, shadowdur, shadowcd, shadowred, shadowrefl, shadowcap, shadowlash, frostpulse, frostslow, frostslowdur");
         handler->PSendSysMessage("Affix Tuning 2: stormcharges, stormdmg, stormrad, stormkb, stormreapply, venomsplash, venomdot, venomstacks, venomdur, venomarmor, venomarmordur");
         handler->PSendSysMessage("Affix Tuning 3: flamenova, flameburn, flameburndur, arcanedmg, arcanerad, arcanemana, arcanemanadur, tidecd, tidedur, tidehp, tidepulse, tideheal, tiderad");
-        handler->PSendSysMessage("Goals/Rewards: zonekills, zoneelites, duntrash, dunboss, raidboss, dailycount, emblemid, itemid, itemcount, itemchance, itemmode, itemscope, zonegold, zoneemb, t1gold, t1emb, t2gold, t2emb, t3gold, t3emb, dungold, dunemb, raidgold, raidemb, dailygold, dailyemb, bountyaffixpct, bountyaffixemb, streakpct, streakmax");
+        handler->PSendSysMessage("Goals/Rewards: zonekills, zoneelites, duntrash, dunboss, raidtrash, raidboss, dailycount, emblemid, itemid, itemcount, itemchance, itemmode, itemscope, zonegold, zoneemb, t1gold, t1emb, t2gold, t2emb, t3gold, t3emb, dungold, dunemb, raidgold, raidemb, dailygold, dailyemb, bountyaffixpct, bountyaffixemb, streakpct, streakmax");
         handler->PSendSysMessage("XP Bonuses: zonexp, t1xp, t2xp, t3xp, dunxp, raidxp, dailyxp (0-1000%), killstreakxp (0-100%), bountykillxp (0-500%), xpbuffpct (0-200%), xpbuffdur (0-3600s)");
         return true;
     }
@@ -8035,7 +8069,10 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
             { "neutral",          &ObjConfig::BountyNeutralUntilAttacked, "Bounty.NeutralUntilAttacked" },
             { "escorts",          &ObjConfig::BountyEscortsEnable,        "Bounty.Escorts" },
             { "incities",         &ObjConfig::BountyAllowInCities,        "Bounty.AllowInCities" },
-            { "ininstances",      &ObjConfig::BountyAllowInInstances,     "Bounty.AllowInInstances" },
+            { "indungeons",       &ObjConfig::BountyAllowInDungeons,      "Bounty.AllowInDungeons" },
+            { "indun",            &ObjConfig::BountyAllowInDungeons,      "Bounty.AllowInDungeons" },
+            { "inraids",          &ObjConfig::BountyAllowInRaids,         "Bounty.AllowInRaids" },
+            { "inraid",           &ObjConfig::BountyAllowInRaids,         "Bounty.AllowInRaids" },
             { "bossdispelimmune", &ObjConfig::BountyBossDispelImmune,     "Bounty.BossDispelImmune" },
             { "weather",          &ObjConfig::BountyWeatherEnable,        "Bounty.Weather.Enable" },
             { "shake",            &ObjConfig::BountyShakeEnable,          "Bounty.CameraShake.Enable" },
@@ -8105,6 +8142,7 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
             { "t3escrank",        &ObjConfig::TierEscortRank[3],                  0u,    4u,      "Tier3.EscortRank" },
             { "duntrash",         &ObjConfig::DungeonTrashCount,                  0u,    150u,    "Dungeon.TrashCount" },
             { "dunboss",          &ObjConfig::DungeonBossCount,                   1u,    20u,     "Dungeon.BossCount" },
+            { "raidtrash",        &ObjConfig::RaidTrashCount,                     0u,    200u,    "Raid.TrashCount" },
             { "raidboss",         &ObjConfig::RaidBossCount,                      1u,    20u,     "Raid.BossCount" },
             { "dailycount",       &ObjConfig::DailyCount,                         1u,    3u,      "Daily.Count" },
             { "emblemid",         &ObjConfig::EmblemItemId,                       0u,    999999u, "Rewards.EmblemItemId" },
@@ -8212,10 +8250,20 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
             msg = std::string("Rewards.CustomItem.Mode set to ") + (ObjConfig::CustomRewardItemMode == 0u ? "Add alongside Emblem/Badge" : "Replace Emblem/Badge");
             ok = true; handled = true;
         }
+        if (!handled && key == "ininstances")
+        {
+            bool b = false;
+            bool curBoth = ObjConfig::BountyAllowInDungeons && ObjConfig::BountyAllowInRaids;
+            if (!parseBool(curBoth, b)) { handler->PSendSysMessage("Expected on/off/toggle."); return false; }
+            ObjConfig::BountyAllowInDungeons = b;
+            ObjConfig::BountyAllowInRaids = b;
+            msg = std::string("Bounty.AllowInDungeons & AllowInRaids are now ") + (b ? "ON" : "OFF");
+            ok = true; handled = true;
+        }
         if (!handled && key == "itemscope")
         {
             if (valLow.empty() || valLow == "cycle")
-                ObjConfig::CustomRewardItemScope = (ObjConfig::CustomRewardItemScope + 1u) % 4u;
+                ObjConfig::CustomRewardItemScope = (ObjConfig::CustomRewardItemScope + 1u) % 6u;
             else if (valLow == "0" || valLow == "all")
                 ObjConfig::CustomRewardItemScope = 0u;
             else if (valLow == "1" || valLow == "bounty" || valLow == "bounties")
@@ -8224,12 +8272,19 @@ bool global_scaling_objectives_commandscript::HandleSetCommand(ChatHandler* hand
                 ObjConfig::CustomRewardItemScope = 2u;
             else if (valLow == "3" || valLow == "nonbounty" || valLow == "other")
                 ObjConfig::CustomRewardItemScope = 3u;
+            else if (valLow == "4" || valLow == "dungeon" || valLow == "dungeons")
+                ObjConfig::CustomRewardItemScope = 4u;
+            else if (valLow == "5" || valLow == "raid" || valLow == "raids")
+                ObjConfig::CustomRewardItemScope = 5u;
             else
             {
-                handler->PSendSysMessage("Usage: .gsobj set itemscope <0|1|2|3|all|bounties|endgame|nonbounty|cycle>");
+                handler->PSendSysMessage("Usage: .gsobj set itemscope <0|1|2|3|4|5|all|bounties|endgame|nonbounty|dungeons|raids|cycle>");
                 return false;
             }
-            static char const* scopeLabels[4] = { "All Objectives", "Bounties Only", "Dungeons / Raids / T3 Only", "Non-Bounty Only (Zone/Dun/Raid/Daily)" };
+            static char const* scopeLabels[6] = {
+                "All Objectives", "Bounties Only", "Dungeons / Raids / T3 Only",
+                "Non-Bounty Only (Zone/Dun/Raid/Daily)", "Dungeons Only", "Raids Only"
+            };
             msg = std::string("Rewards.CustomItem.Scope set to ") + scopeLabels[ObjConfig::CustomRewardItemScope];
             ok = true; handled = true;
         }

@@ -1,5 +1,5 @@
 --------------------------------------------------------------------------------
--- GlobalScalingObjectivesUI (WoW 3.3.5a Companion Addon v2.3.0)
+-- GlobalScalingObjectivesUI (WoW 3.3.5a Companion Addon v2.3.1)
 -- Zero MPQ / Zero SQL - Real-time sync via CHAT_MSG_ADDON (prefix "GSO")
 --------------------------------------------------------------------------------
 
@@ -87,7 +87,8 @@ local OBJ = {
         tempsummon      = true,
         neutral         = true,
         escorts         = true,
-        inInstances     = false,
+        inDungeons      = false,
+        inRaids         = false,
         inCities        = false,
         weatherOn       = true,
         weatherInSec    = 6,
@@ -119,6 +120,7 @@ local OBJ = {
         t3Gold          = 120, t3Emb   = 5, t3Xp    = 225,
         dunTrash        = 20,
         dunBoss         = 2,
+        raidTrash       = 0,
         raidBoss        = 3,
         dailyCount      = 3,
         emblemId         = 0,
@@ -126,7 +128,7 @@ local OBJ = {
         customItemCount  = 1,
         customItemChance = 100,
         customItemMode   = 0, -- 0=Add alongside Emblem, 1=Replace Emblem
-        customItemScope  = 0, -- 0=All Objectives, 1=Bounties Only, 2=Dun/Raid/T3 Only, 3=Non-Bounty Only
+        customItemScope  = 0, -- 0=All, 1=Bounties, 2=Dun/Raid/T3, 3=Non-Bounty, 4=Dungeons Only, 5=Raids Only
         zoneGold        = 25,  zoneEmb   = 1, zoneXp  = 100,
         dunGold         = 60,  dunEmb    = 3, dunXp   = 150,
         raidGold        = 120, raidEmb   = 5, raidXp  = 250,
@@ -731,7 +733,7 @@ RefreshTrackerHUD = function()
             local tag = inst.isRaid and "|cffff6655[Raid]|r " or "|cff66ccff[Dun]|r "
             if inst.completed then
                 table.insert(lines, tag .. "|cff40ff80Instance Objective Complete!|r")
-            elseif inst.isRaid then
+            elseif inst.isRaid and (inst.trashGoal or 0) == 0 then
                 table.insert(lines, string.format("%sBosses: |cffffd700%d/%d|r", tag, inst.bossProg, inst.bossGoal))
             else
                 table.insert(lines, string.format("%sTrash: %d/%d | Boss: |cffffd700%d/%d|r",
@@ -1718,15 +1720,16 @@ do
         { uiKey = "cTempSummon",  label = "NemesisSpn", cmd = "tempsummon" },
         { uiKey = "cNeutral",     label = "Neutral",    cmd = "neutral" },
         { uiKey = "cEscorts",     label = "Escorts",    cmd = "escorts" },
-        { uiKey = "cInCities",    label = "In Cities",  cmd = "incities", tip = "Allow spawning Bounties inside Capitals, Cities, Towns & Sanctuaries (OFF = protected)." },
-        { uiKey = "cInInst",      label = "In Dun/Rd",  cmd = "ininstances", tip = "Allow spawning neutral Intruder Bounties inside Dungeons & Raids." },
-        { uiKey = "cDungeon",     label = "Dun Obj",    cmd = "dungeon" },
-        { uiKey = "cRaid",        label = "Raid Obj",   cmd = "raid" },
-        { uiKey = "cDaily",       label = "Dailies",    cmd = "daily" },
-        { uiKey = "cXP",          label = "QuestXP",    cmd = "xp" },
-        { uiKey = "cStreak",      label = "Streak",     cmd = "streak" },
-        { uiKey = "cAutoGen",     label = "AutoGen",    cmd = "autogen", tip = "Automatically generate Zone/Instance Objectives when entering a new zone or dungeon." },
-        { uiKey = "cChat",        label = "Chat Msg",   cmd = "chat", tip = "Show server chat announcements for spawns and completions." },
+        { uiKey = "cInCities",    label = "In Cities",   cmd = "incities", tip = "Allow spawning Bounties inside Capitals, Cities, Towns & Sanctuaries (OFF = protected)." },
+        { uiKey = "cInDungeons",  label = "In Dungeons", cmd = "indungeons", tip = "Allow spawning neutral Intruder Bounties inside 5-man Dungeons." },
+        { uiKey = "cInRaids",     label = "In Raids",    cmd = "inraids", tip = "Allow spawning neutral Intruder Bounties inside Raids." },
+        { uiKey = "cDungeon",     label = "Dun Obj",     cmd = "dungeon" },
+        { uiKey = "cRaid",        label = "Raid Obj",    cmd = "raid" },
+        { uiKey = "cDaily",       label = "Dailies",     cmd = "daily" },
+        { uiKey = "cXP",          label = "QuestXP",     cmd = "xp" },
+        { uiKey = "cStreak",      label = "Streak",      cmd = "streak" },
+        { uiKey = "cAutoGen",     label = "AutoGen",     cmd = "autogen", tip = "Automatically generate Zone/Instance Objectives when entering a new zone or dungeon." },
+        { uiKey = "cChat",        label = "Chat Msg",    cmd = "chat", tip = "Show server chat announcements for spawns and completions." },
     }
 
     for idx, def in ipairs(togDefs) do
@@ -1749,8 +1752,8 @@ do
     end
 
     local gHdr = tab2:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    gHdr:SetPoint("TOPLEFT", 4, -146)
-    gHdr:SetText("Spawn Weights, Timers (sec) & Goals")
+    gHdr:SetPoint("TOPLEFT", 4, -170)
+    gHdr:SetText("Spawn Weights, Timers (sec) & Goals (Dungeon vs Raid)")
 
     UI.cfgBoxes = {}
 
@@ -1794,23 +1797,24 @@ do
         end
     end
 
-    AddPair(tab2, -168, "T1 Weight:",    "t1Weight",        "t1weight",         0, 1000,  "T1 Dur (s):",  "t1Dur",           "t1dur",           0, 7200)
-    AddPair(tab2, -194, "T2 Weight:",    "t2Weight",        "t2weight",         0, 1000,  "T2 Dur (s):",  "t2Dur",           "t2dur",           0, 7200)
-    AddPair(tab2, -220, "T3 Weight:",    "t3Weight",        "t3weight",         0, 1000,  "T3 Dur (s):",  "t3Dur",           "t3dur",           0, 7200)
-    AddPair(tab2, -246, "AutoSpn (s):",  "autoSpawnSec",    "autospawnsec",     0, 86400, "AutoSpn %:",   "autoSpawnChance", "autospawnchance", 1, 100)
-    AddPair(tab2, -272, "B.Affix Cnt:",  "bountyAffixCnt",  "bountyaffixcount", 0, 2,     "Zone Kills:",  "zoneKills",       "zonekills",       1, 100)
-    AddPair(tab2, -298, "Dun Trash:",    "dunTrash",        "duntrash",         0, 150,   "Dun Bosses:",  "dunBoss",         "dunboss",         1, 20)
-    AddPair(tab2, -324, "Raid Boss:",    "raidBoss",        "raidboss",         1, 20,    "Daily Count:", "dailyCount",      "dailycount",      1, 3)
+    AddPair(tab2, -192, "T1 Weight:",    "t1Weight",        "t1weight",         0, 1000,  "T1 Dur (s):",  "t1Dur",           "t1dur",           0, 7200)
+    AddPair(tab2, -216, "T2 Weight:",    "t2Weight",        "t2weight",         0, 1000,  "T2 Dur (s):",  "t2Dur",           "t2dur",           0, 7200)
+    AddPair(tab2, -240, "T3 Weight:",    "t3Weight",        "t3weight",         0, 1000,  "T3 Dur (s):",  "t3Dur",           "t3dur",           0, 7200)
+    AddPair(tab2, -264, "AutoSpn (s):",  "autoSpawnSec",    "autospawnsec",     0, 86400, "AutoSpn %:",   "autoSpawnChance", "autospawnchance", 1, 100)
+    AddPair(tab2, -288, "B.Affix Cnt:",  "bountyAffixCnt",  "bountyaffixcount", 0, 2,     "Zone Kills:",  "zoneKills",       "zonekills",       1, 100)
+    AddPair(tab2, -312, "Dun Trash:",    "dunTrash",        "duntrash",         0, 150,   "Dun Bosses:",  "dunBoss",         "dunboss",         1, 20)
+    AddPair(tab2, -336, "Raid Trash:",   "raidTrash",       "raidtrash",        0, 200,   "Raid Bosses:", "raidBoss",        "raidboss",        1, 20)
+    AddPair(tab2, -360, "Zone Elites:",  "zoneElites",      "zoneelites",       1, 50,    "Daily Count:", "dailyCount",      "dailycount",      1, 3)
 
     local foot = tab2:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    foot:SetPoint("TOPLEFT", 4, -360)
+    foot:SetPoint("TOPLEFT", 4, -396)
     foot:SetWidth(316)
     foot:SetJustifyH("LEFT")
-    foot:SetText("RAM-only tuning. AutoSpn 0 = manual only. Dur 0 = unlimited timer (in-combat grace always active).")
+    foot:SetText("RAM-only tuning. Raid Trash 0 = bosses only. AutoSpn 0 = manual. Dur 0 = unlimited.")
 
     local bRest = CreateFrame("Button", nil, tab2, "UIPanelButtonTemplate")
     bRest:SetSize(124, 22)
-    bRest:SetPoint("TOPRIGHT", -4, -360)
+    bRest:SetPoint("TOPRIGHT", -4, -396)
     bRest:SetText("Restore .conf")
     bRest:SetScript("OnClick", function() SendServerCmd(".reload config") end)
 
@@ -2170,14 +2174,14 @@ do
     UI.rewItemScopeBtn:SetSize(184, 20)
     UI.rewItemScopeBtn:SetPoint("LEFT", UI.rewItemModeBtn, "RIGHT", 6, 0)
     UI.rewItemScopeBtn:SetScript("OnClick", function()
-        OBJ.cfg.customItemScope = ((OBJ.cfg.customItemScope or 0) + 1) % 4
+        OBJ.cfg.customItemScope = ((OBJ.cfg.customItemScope or 0) + 1) % 6
         SendServerCmd(".gsobj set itemscope " .. tostring(OBJ.cfg.customItemScope))
         if RefreshPanelUI then RefreshPanelUI() end
     end)
     UI.rewItemScopeBtn:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_TOP")
         GameTooltip:AddLine("Which Objectives Grant This Item", 1, 0.85, 0.2)
-        GameTooltip:AddLine("Cycles between: All Objectives -> Bounties Only -> Dungeons, Raids & Tier 3 -> Non-Bounty Only (Zone, Dun, Raid, Daily).", 1, 1, 1, true)
+        GameTooltip:AddLine("Cycles: All Objectives -> Bounties Only -> Dun/Raid/T3 -> Non-Bounty -> Dungeons Only -> Raids Only.", 1, 1, 1, true)
         GameTooltip:Show()
     end)
     UI.rewItemScopeBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -2769,8 +2773,9 @@ RefreshPanelUI = function()
     FormatToggleBtn(UI.cTempSummon,  "NemesisSpn", c.tempsummon)
     FormatToggleBtn(UI.cNeutral,     "Neutral",    c.neutral)
     FormatToggleBtn(UI.cEscorts,     "Escorts",    c.escorts)
-    FormatToggleBtn(UI.cInCities,    "In Cities",  c.inCities)
-    FormatToggleBtn(UI.cInInst,      "In Dun/Rd",  c.inInstances)
+    FormatToggleBtn(UI.cInCities,    "In Cities",   c.inCities)
+    FormatToggleBtn(UI.cInDungeons,  "In Dungeons", c.inDungeons)
+    FormatToggleBtn(UI.cInRaids,     "In Raids",    c.inRaids)
     FormatToggleBtn(UI.cDungeon,     "Dun Obj",    c.dungeon)
     FormatToggleBtn(UI.cRaid,        "Raid Obj",   c.raid)
     FormatToggleBtn(UI.cDaily,       "Dailies",    c.daily)
@@ -2867,6 +2872,10 @@ RefreshPanelUI = function()
             UI.rewItemScopeBtn:SetText("Applies: |cffff6655Dun / Raid / T3|r")
         elseif sc == 3 then
             UI.rewItemScopeBtn:SetText("Applies: |cff40ff80Non-Bounty Only|r")
+        elseif sc == 4 then
+            UI.rewItemScopeBtn:SetText("Applies: |cff66ccffDungeons Only|r")
+        elseif sc == 5 then
+            UI.rewItemScopeBtn:SetText("Applies: |cffff5555Raids Only|r")
         else
             UI.rewItemScopeBtn:SetText("Applies: |cff66eeffAll Objectives|r")
         end
@@ -3118,7 +3127,7 @@ local function HandleAddonMessage(msg)
         OBJ.cfg.tempsummon      = (tonumber(p[15]) == 1)
         OBJ.cfg.neutral         = (tonumber(p[16]) == 1)
         OBJ.cfg.escorts         = (tonumber(p[17]) == 1)
-        OBJ.cfg.inInstances     = (tonumber(p[18]) == 1)
+        OBJ.cfg.inDungeons      = (tonumber(p[18]) == 1)
         OBJ.cfg.autoSpawnSec    = tonumber(p[19]) or 0
         OBJ.cfg.autoSpawnChance = tonumber(p[20]) or 35
         OBJ.isAdmin             = (tonumber(p[21]) == 1)
@@ -3129,6 +3138,11 @@ local function HandleAddonMessage(msg)
         end
         if p[25] and p[25] ~= "" then
             OBJ.cfg.inCities = (tonumber(p[25]) == 1)
+        end
+        if p[26] and p[26] ~= "" then
+            OBJ.cfg.inRaids = (tonumber(p[26]) == 1)
+        else
+            OBJ.cfg.inRaids = OBJ.cfg.inDungeons
         end
         RefreshAllViews()
 
@@ -3173,6 +3187,9 @@ local function HandleAddonMessage(msg)
         OBJ.cfg.pT1Count   = tonumber(p[12]) or 0
         OBJ.cfg.pT2Count   = tonumber(p[13]) or 0
         OBJ.cfg.pT3Count   = tonumber(p[14]) or 0
+        if p[15] and p[15] ~= "" then
+            OBJ.cfg.raidTrash = tonumber(p[15]) or 0
+        end
         RefreshAllViews()
 
     elseif tag == "CFG4" then
@@ -3446,7 +3463,7 @@ do
 
     local bpTitle = blizzPanel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
     bpTitle:SetPoint("TOPLEFT", 16, -16)
-    bpTitle:SetText("|cff33ccffGlobal Scaling Objectives UI|r  |cff888888v2.3.0|r")
+    bpTitle:SetText("|cff33ccffGlobal Scaling Objectives UI|r  |cff888888v2.3.1|r")
 
     local bpSub = blizzPanel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
     bpSub:SetPoint("TOPLEFT", bpTitle, "BOTTOMLEFT", 0, -6)
